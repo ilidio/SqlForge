@@ -8,6 +8,10 @@ from datetime import datetime
 import crypto_utils
 
 def get_data_dir():
+    override = os.environ.get('SQLFORGE_DATA_DIR')
+    if override:
+        os.makedirs(override, exist_ok=True)
+        return override
     if sys.platform == 'win32':
         data_dir = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'SqlForge')
     elif sys.platform == 'darwin':
