@@ -27,7 +27,12 @@ call pyinstaller main.py ^
     --distpath ..\SqlForge\resources\bin ^
     --workpath build ^
     --clean ^
-    --noconsole
+    --noconsole ^
+    --collect-all pymssql ^
+    --collect-all pymysql ^
+    --collect-all oracledb ^
+    --collect-all cryptography ^
+    --collect-all duckdb
 
 set BUILD_EXIT_CODE=%errorlevel%
 

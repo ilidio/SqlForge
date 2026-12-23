@@ -134,7 +134,9 @@ TARGET_ARCH=${2:-$DEFAULT_ARCH}
 echo "Building for Target OS: $TARGET_OS, Target Architecture: $TARGET_ARCH"
 
 # Build the backend executable first
-./scripts/build_backend.sh "$TARGET_OS"
+# Never package a leftover binary from an earlier build, or none at all
+rm -rf SqlForge/resources/bin
+./scripts/build_backend.sh "$TARGET_OS" || exit 1
 
 # Navigate to the SqlForge directory
 pushd SqlForge > /dev/null

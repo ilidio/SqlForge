@@ -11,11 +11,16 @@ echo "Building backend executable for target: ${TARGET_OS:-host}..."
 # Navigate to the SqlForge-Backend directory
 pushd SqlForge-Backend > /dev/null
 
-# Activate virtual environment
-if [ -d "venv" ]; then
-  source venv/bin/activate
-elif [ -d ".venv" ]; then
-  source .venv/bin/activate
+# Call PyInstaller through an interpreter: a moved venv's own scripts and
+# activation point at its old path and would silently pick up another Python.
+if [ -z "$PYTHON" ]; then
+  if [ -x "venv/bin/python" ]; then
+    PYTHON=venv/bin/python
+  elif [ -x ".venv/bin/python" ]; then
+    PYTHON=.venv/bin/python
+  else
+    PYTHON=python
+  fi
 fi
 
 # Build the executable
@@ -25,13 +30,18 @@ fi
 # --workpath: The directory for temporary build files
 # --clean: Clean PyInstaller cache and remove temporary files before building
 # --noconsole: Prevents the console window from appearing on Windows
-pyinstaller main.py \
+"$PYTHON" -m PyInstaller main.py \
     --name sqlforge-backend \
     --onefile \
     --distpath ../SqlForge/resources/bin \
     --workpath build \
     --clean \
-    --noconsole
+    --noconsole \
+    --collect-all pymssql \
+    --collect-all pymysql \
+    --collect-all oracledb \
+    --collect-all cryptography \
+    --collect-all duckdb
 
 BUILD_EXIT_CODE=$?
 
@@ -45,10 +55,9 @@ if [ "$TARGET_OS" == "win" ]; then
   fi
 fi
 
-# Deactivate and return to the original directory
-if [ "$(type -t deactivate)" = "function" ]; then
-  deactivate
-fi
+# --noconsole on macOS also emits an .app bundle that would be packaged twice
+rm -rf ../SqlForge/resources/bin/sqlforge-backend.app
+
 popd > /dev/null
 
 if [ $BUILD_EXIT_CODE -ne 0 ]; then
