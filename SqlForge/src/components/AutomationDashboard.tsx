@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { toast } from 'sonner';
 import { api, type ScheduledTask, type TaskHistory, type ConnectionConfig } from '../api';
 import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogTrigger, DialogFooter } from './ui/dialog';
@@ -96,6 +97,7 @@ export function AutomationDashboard({ open, onOpenChange }: AutomationDashboardP
         task_config: {}
       });
     } catch (err) {
+      toast.error(((err) as { response?: { data?: { detail?: string } } }).response?.data?.detail || 'Failed to save task');
       console.error("Failed to create task", err);
     }
   };
@@ -113,11 +115,13 @@ export function AutomationDashboard({ open, onOpenChange }: AutomationDashboardP
 
   const handleRunTask = async (id: string) => {
     try {
-      await api.runTaskManually(id);
+      const res = await api.runTaskManually(id);
+      if (res.status === 'error') toast.error('Task failed. See the history for details.');
       // Wait a bit then refresh history
       setTimeout(loadData, 2000);
     } catch (err) {
       console.error("Failed to run task", err);
+      toast.error('Failed to run task');
     }
   };
 

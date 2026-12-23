@@ -1,7 +1,7 @@
 import sqlglot
 from sqlglot import transpile, parse_one, exp
 from sqlalchemy import inspect
-from database import get_engine
+from database import get_engine, read_only_block, READ_ONLY_ERROR
 from models import ConnectionConfig
 
 def get_dialect(conn_type: str) -> str:
@@ -187,7 +187,7 @@ def diff_provided_schema_to_db(desired_schema: List[TableSchema], target_config:
         return _perform_diff(source_ddl, target_ddl, source_dialect, target_dialect, "Visual Model", target_config.name)
     except Exception as e:
         import traceback
-        return {"sql_text": f"-- Error: {str(e)}\n-- {traceback.format_exc()}", "statements": []}
+        return {"sql_text": f"-- Error: {str(e)}\n-- {traceback.format_exc()}", "statements": [], "error": str(e)}
 
 def _perform_diff(source_ddl: str, target_ddl: str, source_dialect: str, target_dialect: str, source_name: str, target_name: str) -> dict:
     header = [
@@ -260,14 +260,19 @@ def diff_schemas(source_config: ConnectionConfig, target_config: ConnectionConfi
         
     except Exception as e:
         import traceback
-        return {"sql_text": f"-- Error: {str(e)}\n-- {traceback.format_exc()}", "statements": []}
+        return {"sql_text": f"-- Error: {str(e)}\n-- {traceback.format_exc()}", "statements": [], "error": str(e)}
 
 def sync_schemas(source_config: ConnectionConfig, target_config: ConnectionConfig, dry_run: bool = True):
     """
     Execute the sync process.
     """
     from sqlalchemy import text
+    if not dry_run and read_only_block(target_config):
+        return {"status": "error", "message": READ_ONLY_ERROR, "sql": ""}
+
     result = diff_schemas(source_config, target_config)
+    if result.get("error"):
+        return {"status": "error", "message": f"Schema comparison failed: {result['error']}", "sql": result["sql_text"]}
     sql_text = result["sql_text"]
     statements = result["statements"]
     

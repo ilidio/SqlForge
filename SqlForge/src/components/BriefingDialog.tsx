@@ -44,7 +44,7 @@ export function BriefingDialog({ open, onOpenChange }: BriefingDialogProps) {
     setLoading(true);
     try {
       // Use API key from local storage if available for better summaries
-      const apiKey = localStorage.getItem('ai_api_key') || undefined;
+      const apiKey = localStorage.getItem('gemini_api_key') || undefined;
       const data = await api.getDailyBriefing(apiKey);
       setSummary(data);
     } catch (e) {

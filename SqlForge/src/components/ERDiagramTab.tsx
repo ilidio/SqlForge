@@ -16,6 +16,7 @@ import ReactFlow, {
 import 'reactflow/dist/style.css';
 import dagre from 'dagre';
 import { api, type TableSchema } from '../api';
+import { queryError } from '@/lib/queryResult';
 import { cn } from '../lib/utils';
 import { Loader2, RefreshCw, Plus, Save, Edit2, Trash2, X, Settings2, Download, FileText, FolderOpen, ChevronRight } from 'lucide-react';
 import { Button } from './ui/button';
@@ -555,14 +556,19 @@ export function ERDiagramTab({ connectionId }: ERDiagramTabProps) {
               return;
           }
 
-          await api.runBatchQueries(connectionId, executionStatements.map(s => ({
-              type: 'query',
-              table: '',
-              data: {},
-              where: {},
-              raw_sql: s
-          })));
-          
+          // /query/batch only does row operations, so DDL goes through /query one statement at a time.
+          for (const [i, statement] of executionStatements.entries()) {
+              const error = queryError(await api.runQuery(connectionId, statement));
+              if (error) {
+                  toast.error(`Statement ${i + 1} of ${executionStatements.length} failed: ${error}`, {
+                      description: i > 0 ? `The first ${i} statement(s) were already applied.` : 'Nothing was applied.',
+                  });
+                  setIsDdlDialogOpen(false);
+                  if (i > 0) fetchAndLayout();
+                  return;
+              }
+          }
+
           toast.success("Database schema updated!");
           setIsDdlDialogOpen(false);
           setIsEditMode(false);

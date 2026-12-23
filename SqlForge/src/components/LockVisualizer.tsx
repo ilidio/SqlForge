@@ -173,7 +173,8 @@ export function LockVisualizer({ connectionId }: LockVisualizerProps) {
     const handleKill = async () => {
         if (!killTarget) return;
         try {
-            await api.killSession(connectionId, killTarget);
+            const res = await api.killSession(connectionId, killTarget);
+            if (!res.success) throw new Error((res as { error?: string }).error || res.message);
             toast.success(`Session ${killTarget} killed.`);
             setRefreshKey(prev => prev + 1);
         } catch (e: any) {

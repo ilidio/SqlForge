@@ -3,9 +3,9 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Button } from '@/components/ui/button';
 import { api, type ConnectionConfig } from '../api';
 import { toast } from 'sonner';
-import { Activity, Users, Clock, Zap, Database, Trash2, RefreshCw, BarChart3, ShieldAlert, ExternalLink, Layout, ShieldCheck, AlertTriangle, History } from 'lucide-react';
+import { Activity, Users, Clock, Zap, Database, Trash2, RefreshCw, ShieldAlert, ExternalLink, Layout, ShieldCheck, AlertTriangle, History } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, AreaChart, Area } from 'recharts';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 interface MonitorDashboardProps {
@@ -16,7 +16,7 @@ interface MonitorDashboardProps {
 export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboardProps) {
     const [connections, setConnections] = useState<ConnectionConfig[]>([]);
     const [selectedId, setSelectedId] = useState<string | null>(null);
-    const [metrics, setMetrics] = useState<any[]>([]);
+    const [killPid, setKillPid] = useState<string | null>(null);
     const [processes, setProcesses] = useState<any[]>([]);
     const [healthScore, setHealthScore] = useState<number>(100);
     const [risks, setRisks] = useState<any[]>([]);
@@ -57,22 +57,17 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
         }
     }, [open, selectedId]);
 
-    // Simulate real-time data for charts
-    useEffect(() => {
-        if (!open || !selectedId) return;
-
-        const interval = setInterval(() => {
-            const newMetric = {
-                time: new Date().toLocaleTimeString().split(' ')[0],
-                tps: Math.floor(Math.random() * 100) + 50,
-                cpu: Math.floor(Math.random() * 30) + 5,
-                connections: Math.floor(Math.random() * 10) + 2
-            };
-            setMetrics(prev => [...prev.slice(-19), newMetric]);
-        }, 2000);
-
-        return () => clearInterval(interval);
-    }, [open, selectedId]);
+    const killProcess = async () => {
+        if (!selectedId || !killPid) return;
+        try {
+            const res = await api.killSession(selectedId, killPid);
+            if (!res.success) throw new Error((res as { error?: string }).error || res.message);
+            toast.success(`Process ${killPid} terminated.`);
+            fetchData();
+        } catch (e: any) {
+            toast.error("Failed to terminate process: " + e.message);
+        }
+    };
 
     return (
         <Dialog open={open} onOpenChange={onOpenChange}>
@@ -108,7 +103,7 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
                         <div className="px-6 border-b bg-background">
                             <TabsList className="bg-transparent h-12 p-0 gap-6">
                                 <TabsTrigger value="stats" className="data-[state=active]:bg-transparent data-[state=active]:shadow-none data-[state=active]:border-b-2 data-[state=active]:border-primary rounded-none px-1 h-12 gap-2 text-xs font-bold uppercase tracking-wider">
-                                    <Activity size={14} /> Live Stats
+                                    <Activity size={14} /> Processes
                                 </TabsTrigger>
                                 <TabsTrigger value="health" className="data-[state=active]:bg-transparent data-[state=active]:shadow-none data-[state=active]:border-b-2 data-[state=active]:border-primary rounded-none px-1 h-12 gap-2 text-xs font-bold uppercase tracking-wider">
                                     <ShieldCheck size={14} /> Health Audit
@@ -121,11 +116,9 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
 
                         <TabsContent value="stats" className="flex-1 p-6 space-y-6 mt-0">
                             {/* Top Stats Cards */}
-                            <div className="grid grid-cols-4 gap-4">
+                            <div className="grid grid-cols-2 gap-4">
                                 {[
-                                    { label: 'Transactions/s', value: metrics[metrics.length-1]?.tps || 0, icon: Zap, color: 'text-amber-500' },
-                                    { label: 'Active Connections', value: metrics[metrics.length-1]?.connections || 0, icon: Users, color: 'text-blue-500' },
-                                    { label: 'CPU Load', value: `${metrics[metrics.length-1]?.cpu || 0}%`, icon: BarChart3, color: 'text-purple-500' },
+                                    { label: 'Listed Processes', value: processes.length, icon: Users, color: 'text-blue-500' },
                                     { label: 'Health Score', value: `${healthScore}%`, icon: ShieldAlert, color: healthScore > 80 ? 'text-emerald-500' : healthScore > 50 ? 'text-amber-500' : 'text-destructive' },
                                 ].map((stat, i) => (
                                     <div key={i} className="bg-background border rounded-xl p-4 shadow-sm space-y-2">
@@ -138,51 +131,9 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
                                 ))}
                             </div>
 
-                            {/* Charts Row */}
-                            <div className="grid grid-cols-2 gap-6">
-                                <div className="bg-background border rounded-xl p-4 shadow-sm h-64 flex flex-col">
-                                    <h3 className="text-xs font-bold mb-4 flex items-center gap-2">
-                                        <Zap size={14} className="text-amber-500" /> Throughput (TPS)
-                                    </h3>
-                                    <div className="flex-1">
-                                        <ResponsiveContainer width="100%" height="100%">
-                                            <AreaChart data={metrics}>
-                                                <defs>
-                                                    <linearGradient id="colorTps" x1="0" y1="0" x2="0" y2="1">
-                                                        <stop offset="5%" stopColor="oklch(var(--primary))" stopOpacity={0.3}/>
-                                                        <stop offset="95%" stopColor="oklch(var(--primary))" stopOpacity={0}/>
-                                                    </linearGradient>
-                                                </defs>
-                                                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="oklch(var(--border))" />
-                                                <XAxis dataKey="time" hide />
-                                                <YAxis fontSize={10} axisLine={false} tickLine={false} />
-                                                <Tooltip 
-                                                    contentStyle={{ backgroundColor: 'oklch(var(--background))', borderColor: 'oklch(var(--border))', fontSize: '10px' }}
-                                                />
-                                                <Area type="monotone" dataKey="tps" stroke="oklch(var(--primary))" fillOpacity={1} fill="url(#colorTps)" />
-                                            </AreaChart>
-                                        </ResponsiveContainer>
-                                    </div>
-                                </div>
-                                <div className="bg-background border rounded-xl p-4 shadow-sm h-64 flex flex-col">
-                                    <h3 className="text-xs font-bold mb-4 flex items-center gap-2">
-                                        <BarChart3 size={14} className="text-purple-500" /> CPU Utilization
-                                    </h3>
-                                    <div className="flex-1">
-                                        <ResponsiveContainer width="100%" height="100%">
-                                            <LineChart data={metrics}>
-                                                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="oklch(var(--border))" />
-                                                <XAxis dataKey="time" hide />
-                                                <YAxis fontSize={10} axisLine={false} tickLine={false} />
-                                                <Tooltip 
-                                                    contentStyle={{ backgroundColor: 'oklch(var(--background))', borderColor: 'oklch(var(--border))', fontSize: '10px' }}
-                                                />
-                                                <Line type="monotone" dataKey="cpu" stroke="#a855f7" strokeWidth={2} dot={false} />
-                                            </LineChart>
-                                        </ResponsiveContainer>
-                                    </div>
-                                </div>
-                            </div>
+                            <p className="text-xs text-muted-foreground border border-dashed rounded-xl p-4">
+                                Live throughput and CPU metrics are not available yet. Use the Insights (Grafana) tab if the monitoring stack is running.
+                            </p>
 
                             {/* Process List */}
                             <div className="bg-background border rounded-xl shadow-sm overflow-hidden flex flex-col">
@@ -191,8 +142,8 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
                                         <Database size={14} className="text-primary" /> Active Processes
                                     </h3>
                                     <div className="flex items-center gap-2">
-                                        <span className="text-[10px] text-muted-foreground">Auto-refreshing every 2s</span>
-                                        <Button variant="ghost" size="icon-sm" className="h-6 w-6"><RefreshCw size={12} /></Button>
+                                        <span className="text-[10px] text-muted-foreground">Auto-refreshing every 5s</span>
+                                        <Button variant="ghost" size="icon-sm" className="h-6 w-6" onClick={fetchData} title="Refresh"><RefreshCw size={12} /></Button>
                                     </div>
                                 </div>
                                 <table className="w-full text-left border-collapse">
@@ -221,7 +172,7 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
                                                     )}>{p.state}</span>
                                                 </td>
                                                 <td className="px-4 py-3 text-right">
-                                                    <Button variant="ghost" size="icon-sm" className="h-7 w-7 text-destructive hover:bg-destructive/10" onClick={() => toast.info("Terminating process... (Feature integrated)")}>
+                                                    <Button variant="ghost" size="icon-sm" className="h-7 w-7 text-destructive hover:bg-destructive/10" onClick={() => setKillPid(String(p.pid))} title="Terminate process">
                                                         <Trash2 size={14} />
                                                     </Button>
                                                 </td>
@@ -369,6 +320,15 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
                 <DialogFooter className="p-4 bg-muted/30 border-t shrink-0">
                     <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>Close Diagnostics</Button>
                 </DialogFooter>
+                <ConfirmDialog
+                    open={!!killPid}
+                    onOpenChange={(o) => !o && setKillPid(null)}
+                    title="Terminate process"
+                    description={`Terminate process ${killPid}? Any active transaction will be rolled back.`}
+                    confirmText="Terminate"
+                    variant="destructive"
+                    onConfirm={killProcess}
+                />
             </DialogContent>
         </Dialog>
     );

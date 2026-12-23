@@ -158,14 +158,6 @@ function App() {
           }
       }
 
-      // Execute Query (F5 or ⌘Enter)
-      if (e.key === 'F5' || ((e.metaKey || e.ctrlKey) && e.key === 'Enter')) {
-          if (activeTabId && tabs.find(t => t.id === activeTabId)?.type === 'query') {
-              e.preventDefault();
-              activeQueryTabRef.current?.executeQuery();
-          }
-      }
-
       if (e.key === 'F11') {
           e.preventDefault();
           if (!document.fullscreenElement) {
@@ -191,6 +183,34 @@ function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [selectedConnectionId, connections, activeTabId, tabs]);
+
+  // Editor shortcuts run in the capture phase and ignore the input guard above,
+  // because Monaco types into a textarea and swallows the keys it handles.
+  useEffect(() => {
+    const handleEditorKeys = (e: KeyboardEvent) => {
+      const type = tabs.find(t => t.id === activeTabId)?.type;
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+      let run: (() => void) | undefined;
+      if (type === 'query') {
+          const editor = activeQueryTabRef.current;
+          if (e.key === 'F5' || (mod && e.key === 'Enter')) run = () => editor?.executeQuery();
+          else if (mod && !e.shiftKey && key === 's') run = () => editor?.saveQuery();
+          else if (mod && e.shiftKey && key === 'f') run = () => editor?.formatSql();
+          else if (e.key === 'F9') run = () => editor?.focus();
+          else if (e.key === 'F10') run = () => editor?.focusResults();
+      } else if (type === 'table' && e.key === 'F10') {
+          run = () => activeTableTabRef.current?.focus();
+      }
+      if (run) {
+          e.preventDefault();
+          e.stopPropagation();
+          run();
+      }
+    };
+    window.addEventListener('keydown', handleEditorKeys, true);
+    return () => window.removeEventListener('keydown', handleEditorKeys, true);
+  }, [activeTabId, tabs]);
 
   const handleOpenBuilder = (connId: string) => {
     const newTab: Tab = {
@@ -456,6 +476,164 @@ function App() {
       }
   };
 
+  const handleAction = async (action: string) => {
+      if (action === 'new_query' && effectiveConnectionId) {
+          handleOpenQuery(effectiveConnectionId);
+      }
+      if (action === 'new_connection') {
+          setEditingConnection(null);
+          setIsModalOpen(true);
+      }
+      if (action === 'open_settings') setIsSettingsOpen(true);
+      if (action === 'open_docs') { setHelpTab('docs'); setIsHelpOpen(true); }
+      if (action === 'open_shortcuts') { setHelpTab('shortcuts'); setIsHelpOpen(true); }
+      if (action === 'open_about') { setHelpTab('about'); setIsHelpOpen(true); }
+      
+      if (action === 'test_connection' && (selectedConnectionId || activeTab?.connectionId)) {
+          const connId = activeTab?.connectionId || selectedConnectionId;
+          try {
+              const conns = await api.getConnections();
+              const conn = conns.find(c => c.id === connId);
+              if (conn) {
+                  const res = await api.testConnection(conn);
+                  toast.info(`${conn.name}: ${res.message}`);
+              }
+          } catch {
+              toast.error("Error testing connection");
+          }
+      }
+      if ((action === 'edit_connection' || action === 'connection_properties') && (selectedConnectionId || activeTab?.connectionId)) {
+          const connId = activeTab?.connectionId || selectedConnectionId;
+          try {
+              const conns = await api.getConnections();
+              const conn = conns.find(c => c.id === connId);
+              if (conn) {
+                  setEditingConnection(conn);
+                  setIsModalOpen(true);
+              }
+          } catch {
+              toast.error("Error loading connection data");
+          }
+      }
+      if (action === 'duplicate_connection' && (selectedConnectionId || activeTab?.connectionId)) {
+          const connId = activeTab?.connectionId || selectedConnectionId;
+          try {
+              const conns = await api.getConnections();
+              const conn = conns.find(c => c.id === connId);
+              if (conn) {
+                  const cloned = { ...conn, id: undefined, name: `${conn.name} (Copy)` };
+                  setEditingConnection(cloned);
+                  setIsModalOpen(true);
+              }
+          } catch {
+              toast.error("Error duplicating connection");
+          }
+      }
+      if (action === 'delete_connection' && (selectedConnectionId || activeTab?.connectionId)) {
+          const connId = activeTab?.connectionId || selectedConnectionId;
+          setConnectionToDelete(connId || null);
+          setIsConfirmDeleteOpen(true);
+      }
+      if (action === 'delete_all_connections') {
+          setIsConfirmDeleteAllOpen(true);
+      }
+      if (['refresh_metadata'].includes(action) && (selectedConnectionId || activeTab?.connectionId)) {
+          setRefreshTrigger(prev => prev + 1);
+      }
+
+      if (action === 'connect' && effectiveConnectionId) {
+        const conn = connections.find(c => c.id === effectiveConnectionId);
+        if (conn) {
+            try {
+                const res = await api.testConnection(conn);
+                if (res.success) {
+                    toast.success(`Connected to ${conn.name}`);
+                    setRefreshTrigger(prev => prev + 1);
+                } else {
+                    toast.error(`Failed to connect to ${conn.name}: ${res.message}`);
+                }
+            } catch (e: any) {
+                toast.error(`Error connecting: ${e.message}`);
+            }
+        }
+      }
+
+      if (action === 'reconnect' && effectiveConnectionId) {
+        const conn = connections.find(c => c.id === effectiveConnectionId);
+        if (conn) {
+            try {
+                const res = await api.testConnection(conn);
+                if (res.success) {
+                    toast.success(`Reconnected to ${conn.name}`);
+                    setRefreshTrigger(prev => prev + 1);
+                } else {
+                    toast.error(`Failed to reconnect to ${conn.name}: ${res.message}`);
+                }
+            } catch (e: any) {
+                toast.error(`Error reconnecting: ${e.message}`);
+            }
+        }
+      }
+
+      if (action === 'disconnect' && effectiveConnectionId) {
+        setHealthStatuses(prev => ({ ...prev, [effectiveConnectionId]: 'offline' }));
+        toast.info("Disconnected");
+      }
+
+      if (action === 'toggle_sidebar') setIsSidebarVisible(prev => !prev);
+      if (action === 'toggle_focus') {
+          setIsFocusMode(prev => {
+              const next = !prev;
+              if (next) setIsSidebarVisible(false);
+              else setIsSidebarVisible(true);
+              return next;
+          });
+      }
+      if (action === 'open_browser' && (selectedConnectionId || activeTab?.connectionId)) {
+          handleOpenBrowser(activeTab?.connectionId || selectedConnectionId!);
+      }
+      if (action === 'toggle_theme') setTheme(theme === 'dark' ? 'light' : 'dark');
+      if (action === 'toggle_fullscreen') {
+          if (!document.fullscreenElement) {
+              document.documentElement.requestFullscreen();
+          } else if (document.exitFullscreen) {
+              document.exitFullscreen();
+          }
+      }
+
+      if (action === 'format_sql' && activeTab?.type === 'query') activeQueryTabRef.current?.formatSql();
+      if (action === 'save_query' && activeTab?.type === 'query') activeQueryTabRef.current?.saveQuery();
+      if (action === 'undo' && activeTab?.type === 'query') activeQueryTabRef.current?.undo();
+      if (action === 'redo' && activeTab?.type === 'query') activeQueryTabRef.current?.redo();
+      if (action === 'focus_editor' && activeTab?.type === 'query') activeQueryTabRef.current?.focus();
+      if (action === 'focus_results') {
+          if (activeTab?.type === 'query') activeQueryTabRef.current?.focusResults();
+          else if (activeTab?.type === 'table') activeTableTabRef.current?.focus();
+      }
+
+      if (action === 'ai_copilot') {
+          if (activeTab) {
+              activeQueryTabRef.current?.toggleAi(true);
+          } else {
+              setIsSettingsOpen(true);
+          }
+      }
+
+      if (action === 'data_transfer') { setSyncMode('transfer'); setIsSyncOpen(true); }
+      if (action === 'data_sync') { setSyncMode('data'); setIsSyncOpen(true); }
+      if (action === 'struct_sync') { setSyncMode('structure'); setIsSyncOpen(true); }
+      if (action === 'federated_query') setIsFederatedQueryOpen(true);
+
+      if (action === 'backup') { setBackupMode('backup'); setIsBackupOpen(true); }
+      if (action === 'restore') { setBackupMode('restore'); setIsBackupOpen(true); }
+      if (action === 'run_script') { setBackupMode('execute'); setIsBackupOpen(true); }
+      if (action === 'open_dictionary') setIsDictionaryOpen(true);
+      if (action === 'monitor') setIsMonitorOpen(true);
+      if (action === 'automation') setIsAutomationOpen(true);
+      if (action === 'open_briefing') setIsBriefingOpen(true);
+      if (action === 'refresh') setRefreshTrigger(prev => prev + 1);
+  };
+
   return (
     <div className="flex flex-col h-screen w-screen bg-background text-foreground overflow-hidden font-sans">
       {!isFocusMode && (
@@ -465,163 +643,7 @@ function App() {
             hasSelectedConnection={!!effectiveConnectionId}
             hasConnections={connections.length > 0}
             isConnected={isConnected}
-            onAction={async (action) => {
-              if (action === 'new_query' && effectiveConnectionId) {
-                  handleOpenQuery(effectiveConnectionId);
-              }
-              if (action === 'new_connection') {
-                  setEditingConnection(null);
-                  setIsModalOpen(true);
-              }
-              if (action === 'open_settings') setIsSettingsOpen(true);
-              if (action === 'open_docs') { setHelpTab('docs'); setIsHelpOpen(true); }
-              if (action === 'open_shortcuts') { setHelpTab('shortcuts'); setIsHelpOpen(true); }
-              if (action === 'open_about') { setHelpTab('about'); setIsHelpOpen(true); }
-              
-              if (action === 'test_connection' && (selectedConnectionId || activeTab?.connectionId)) {
-                  const connId = activeTab?.connectionId || selectedConnectionId;
-                  try {
-                      const conns = await api.getConnections();
-                      const conn = conns.find(c => c.id === connId);
-                      if (conn) {
-                          const res = await api.testConnection(conn);
-                          toast.info(`${conn.name}: ${res.message}`);
-                      }
-                  } catch {
-                      toast.error("Error testing connection");
-                  }
-              }
-              if ((action === 'edit_connection' || action === 'connection_properties') && (selectedConnectionId || activeTab?.connectionId)) {
-                  const connId = activeTab?.connectionId || selectedConnectionId;
-                  try {
-                      const conns = await api.getConnections();
-                      const conn = conns.find(c => c.id === connId);
-                      if (conn) {
-                          setEditingConnection(conn);
-                          setIsModalOpen(true);
-                      }
-                  } catch {
-                      toast.error("Error loading connection data");
-                  }
-              }
-              if (action === 'duplicate_connection' && (selectedConnectionId || activeTab?.connectionId)) {
-                  const connId = activeTab?.connectionId || selectedConnectionId;
-                  try {
-                      const conns = await api.getConnections();
-                      const conn = conns.find(c => c.id === connId);
-                      if (conn) {
-                          const cloned = { ...conn, id: undefined, name: `${conn.name} (Copy)` };
-                          setEditingConnection(cloned);
-                          setIsModalOpen(true);
-                      }
-                  } catch {
-                      toast.error("Error duplicating connection");
-                  }
-              }
-              if (action === 'delete_connection' && (selectedConnectionId || activeTab?.connectionId)) {
-                  const connId = activeTab?.connectionId || selectedConnectionId;
-                  setConnectionToDelete(connId || null);
-                  setIsConfirmDeleteOpen(true);
-              }
-              if (action === 'delete_all_connections') {
-                  setIsConfirmDeleteAllOpen(true);
-              }
-              if (['refresh_metadata'].includes(action) && (selectedConnectionId || activeTab?.connectionId)) {
-                  setRefreshTrigger(prev => prev + 1);
-              }
-
-              if (action === 'connect' && effectiveConnectionId) {
-                const conn = connections.find(c => c.id === effectiveConnectionId);
-                if (conn) {
-                    try {
-                        const res = await api.testConnection(conn);
-                        if (res.success) {
-                            toast.success(`Connected to ${conn.name}`);
-                            setRefreshTrigger(prev => prev + 1);
-                        } else {
-                            toast.error(`Failed to connect to ${conn.name}: ${res.message}`);
-                        }
-                    } catch (e: any) {
-                        toast.error(`Error connecting: ${e.message}`);
-                    }
-                }
-              }
-
-              if (action === 'reconnect' && effectiveConnectionId) {
-                const conn = connections.find(c => c.id === effectiveConnectionId);
-                if (conn) {
-                    try {
-                        const res = await api.testConnection(conn);
-                        if (res.success) {
-                            toast.success(`Reconnected to ${conn.name}`);
-                            setRefreshTrigger(prev => prev + 1);
-                        } else {
-                            toast.error(`Failed to reconnect to ${conn.name}: ${res.message}`);
-                        }
-                    } catch (e: any) {
-                        toast.error(`Error reconnecting: ${e.message}`);
-                    }
-                }
-              }
-
-              if (action === 'disconnect' && effectiveConnectionId) {
-                setHealthStatuses(prev => ({ ...prev, [effectiveConnectionId]: 'offline' }));
-                toast.info("Disconnected");
-              }
-
-              if (action === 'toggle_sidebar') setIsSidebarVisible(prev => !prev);
-              if (action === 'toggle_focus') {
-                  setIsFocusMode(prev => {
-                      const next = !prev;
-                      if (next) setIsSidebarVisible(false);
-                      else setIsSidebarVisible(true);
-                      return next;
-                  });
-              }
-              if (action === 'open_browser' && (selectedConnectionId || activeTab?.connectionId)) {
-                  handleOpenBrowser(activeTab?.connectionId || selectedConnectionId!);
-              }
-              if (action === 'toggle_theme') setTheme(theme === 'dark' ? 'light' : 'dark');
-              if (action === 'toggle_fullscreen') {
-                  if (!document.fullscreenElement) {
-                      document.documentElement.requestFullscreen();
-                  } else if (document.exitFullscreen) {
-                      document.exitFullscreen();
-                  }
-              }
-
-              if (action === 'format_sql' && activeTab?.type === 'query') activeQueryTabRef.current?.formatSql();
-              if (action === 'save_query' && activeTab?.type === 'query') activeQueryTabRef.current?.saveQuery();
-              if (action === 'undo' && activeTab?.type === 'query') activeQueryTabRef.current?.undo();
-              if (action === 'redo' && activeTab?.type === 'query') activeQueryTabRef.current?.redo();
-              if (action === 'focus_editor' && activeTab?.type === 'query') activeQueryTabRef.current?.focus();
-              if (action === 'focus_results') {
-                  if (activeTab?.type === 'query') activeQueryTabRef.current?.focusResults();
-                  else if (activeTab?.type === 'table') activeTableTabRef.current?.focus();
-              }
-
-              if (action === 'ai_copilot') {
-                  if (activeTab) {
-                      activeQueryTabRef.current?.toggleAi(true);
-                  } else {
-                      setIsSettingsOpen(true);
-                  }
-              }
-
-              if (action === 'data_transfer') { setSyncMode('transfer'); setIsSyncOpen(true); }
-              if (action === 'data_sync') { setSyncMode('data'); setIsSyncOpen(true); }
-              if (action === 'struct_sync') { setSyncMode('structure'); setIsSyncOpen(true); }
-              if (action === 'federated_query') setIsFederatedQueryOpen(true);
-
-              if (action === 'backup') { setBackupMode('backup'); setIsBackupOpen(true); }
-              if (action === 'restore') { setBackupMode('restore'); setIsBackupOpen(true); }
-              if (action === 'run_script') { setBackupMode('execute'); setIsBackupOpen(true); }
-              if (action === 'open_dictionary') setIsDictionaryOpen(true);
-              if (action === 'monitor') setIsMonitorOpen(true);
-              if (action === 'automation') setIsAutomationOpen(true);
-              if (action === 'open_briefing') setIsBriefingOpen(true);
-              if (action === 'refresh') setRefreshTrigger(prev => prev + 1);
-          }} 
+            onAction={handleAction}
         />
       )}
       <div className="flex-1 flex overflow-hidden">
@@ -836,12 +858,7 @@ function App() {
       <CommandPalette 
         open={isCommandPaletteOpen} 
         onOpenChange={setIsCommandPaletteOpen}
-        onAction={(action) => {
-            if (action === 'new_query' && activeTab) handleOpenQuery(activeTab.connectionId);
-            if (action === 'new_connection') setIsModalOpen(true);
-            if (action === 'open_settings') setIsSettingsOpen(true);
-            if (action === 'refresh') setRefreshTrigger(prev => prev + 1);
-        }}
+        onAction={handleAction}
       />
 
       <HelpDialog 

@@ -1,5 +1,7 @@
 import { useState, useEffect } from 'react';
 import { api } from '../api';
+import { queryError } from '@/lib/queryResult';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -17,6 +19,7 @@ export function IndexAdvisor({ open, onOpenChange, connectionId, sql }: IndexAdv
     const [loading, setLoading] = useState(false);
     const [result, setResult] = useState<any>(null);
     const [applying, setApplying] = useState<string | null>(null);
+    const [confirmDdl, setConfirmDdl] = useState<string | null>(null);
     
     // What-If State
     const [simulating, setSimulating] = useState<string | null>(null);
@@ -54,7 +57,8 @@ export function IndexAdvisor({ open, onOpenChange, connectionId, sql }: IndexAdv
     const applyIndex = async (ddl: string) => {
         setApplying(ddl);
         try {
-            await api.runQuery(connectionId, ddl);
+            const error = queryError(await api.runQuery(connectionId, ddl));
+            if (error) throw new Error(error);
             toast.success("Index created successfully!");
             setResult((prev: any) => ({
                 ...prev,
@@ -189,7 +193,7 @@ export function IndexAdvisor({ open, onOpenChange, connectionId, sql }: IndexAdv
                                                             </Button>
                                                             <Button 
                                                                 size="sm" 
-                                                                onClick={() => applyIndex(rec.ddl)}
+                                                                onClick={() => setConfirmDdl(rec.ddl)}
                                                                 disabled={applying === rec.ddl}
                                                             >
                                                                 {applying === rec.ddl ? (
@@ -222,6 +226,15 @@ export function IndexAdvisor({ open, onOpenChange, connectionId, sql }: IndexAdv
                     <Button variant="outline" onClick={() => onOpenChange(false)}>Close</Button>
                 </div>
             </DialogContent>
+
+            <ConfirmDialog
+                open={!!confirmDdl}
+                onOpenChange={(o) => !o && setConfirmDdl(null)}
+                title="Create index"
+                description={`This will run against your database: ${confirmDdl}`}
+                confirmText="Run statement"
+                onConfirm={() => confirmDdl && applyIndex(confirmDdl)}
+            />
 
             {/* Simulation Result Dialog */}
             <Dialog open={showSimResult} onOpenChange={setShowSimResult}>

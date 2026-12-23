@@ -28,7 +28,7 @@ export const CommandPalette: React.FC<Props> = ({ open, onOpenChange, onAction }
         { id: 'settings', label: 'Open Settings', description: 'Configure application preferences', icon: <Settings size={16}/>, shortcut: '⌘,', action: () => onAction('open_settings') },
         { id: 'ai-chat', label: 'Ask AI Copilot', description: 'Generate SQL using natural language', icon: <Sparkles size={16} className="text-purple-500"/>, action: () => onAction('ai_copilot') },
         { id: 'refresh', label: 'Refresh Metadata', description: 'Reload tables and schemas from database', icon: <Zap size={16} className="text-amber-500"/>, action: () => onAction('refresh') },
-        { id: 'docs', label: 'Documentation', description: 'Open SqlForge documentation', icon: <FileText size={16}/>, action: () => onAction('docs') },
+        { id: 'docs', label: 'Documentation', description: 'Open SqlForge documentation', icon: <FileText size={16}/>, action: () => onAction('open_docs') },
         { id: 'toggle-sidebar', label: 'Toggle Sidebar', description: 'Show or hide the Object Browser', icon: <Zap size={16}/>, shortcut: 'F8', action: () => onAction('toggle_sidebar') },
         { id: 'toggle-theme', label: 'Toggle Theme', description: 'Switch between light and dark mode', icon: <Zap size={16}/>, action: () => onAction('toggle_theme') },
     ];

@@ -139,6 +139,11 @@ test('ResultsTable displays data and handles inline editing', async () => {
     // Click Apply
     fireEvent.click(screen.getByText(/Apply Changes/i));
 
+    // Nothing runs until the SQL preview is confirmed
+    expect(screen.getByText(/UPDATE users SET name = 'Alicia' WHERE id = 1 AND name = 'Alice';/)).toBeInTheDocument();
+    expect(api.runBatchQueries).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Execute' }));
+
     await waitFor(() => {
         expect(api.runBatchQueries).toHaveBeenCalled();
         expect(onRefresh).toHaveBeenCalled();

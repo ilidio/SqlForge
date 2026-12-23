@@ -16,7 +16,7 @@ interface ExportWizardProps {
 
 export default function ExportWizard({ open, onOpenChange, connectionId, tableName }: ExportWizardProps) {
     const [step, setStep] = useState(1);
-    const [format, setFormat] = useState<'csv' | 'json' | 'sql' | 'excel' | 'xml' | 'txt' | 'dbf'>('csv');
+    const [format, setFormat] = useState<'csv' | 'json' | 'sql' | 'excel' | 'xml' | 'txt'>('csv');
     const [masked, setMasked] = useState(false);
     const [exporting, setExporting] = useState(false);
     const [progress, setProgress] = useState(0);
@@ -37,7 +37,6 @@ export default function ExportWizard({ open, onOpenChange, connectionId, tableNa
         { id: 'json', name: 'JSON (Object Notation)', icon: FileJson, color: 'text-amber-500', desc: 'Web APIs & App Integration' },
         { id: 'xml', name: 'XML (Markup Language)', icon: FileCode, color: 'text-orange-500', desc: 'Legacy systems & Data exchange' },
         { id: 'txt', name: 'Plain Text (.txt)', icon: FileText, color: 'text-slate-500', desc: 'Simple text dump' },
-        { id: 'dbf', name: 'dBase (DBF)', icon: Database, color: 'text-blue-600', desc: 'Legacy databases & GIS' },
         { id: 'sql', name: 'SQL (INSERT statements)', icon: FileCode, color: 'text-blue-500', desc: 'Database Migrations' },
     ];
 

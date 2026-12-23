@@ -13,7 +13,7 @@
     "lint": "eslint .",
     "test": "vitest run",
     "preview": "vite preview",
-    "electron-dev": "concurrently \"npm run dev\" \"electron .\"",
+    "electron-dev": "concurrently \"npm run dev\" \"electron . --dev\"",
     "electron-build": "npm run build && electron-builder",
     "start": "electron ."
   },

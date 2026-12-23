@@ -100,6 +100,9 @@ export const ConnectionModal: React.FC<Props> = ({ isOpen, onClose, onSave, edit
     }
   };
 
+  const ssh = config.ssh ?? { enabled: false, host: '', port: 22, username: '' };
+  const setSsh = (patch: Partial<typeof ssh>) => setConfig({ ...config, ssh: { ...ssh, ...patch } });
+
   const dbTypes = [
     { id: 'sqlite', name: 'SQLite', icon: Database },
     { id: 'postgresql', name: 'PostgreSQL', icon: Server },
@@ -255,6 +258,34 @@ export const ConnectionModal: React.FC<Props> = ({ isOpen, onClose, onSave, edit
                   <Label htmlFor="password">Password</Label>
                   <Input id="password" type="password" value={config.password} onChange={e => setConfig({...config, password: e.target.value})} />
                 </div>
+                <label className="col-span-6 flex items-center gap-2.5 cursor-pointer">
+                  <Checkbox id="ssh-enabled" checked={ssh.enabled} onCheckedChange={(c) => setSsh({ enabled: c === true })} />
+                  <span className="text-xs font-semibold">Connect through an SSH tunnel</span>
+                </label>
+                {ssh.enabled && (
+                  <>
+                    <div className="col-span-4 grid gap-2">
+                      <Label htmlFor="ssh-host">SSH Host</Label>
+                      <Input id="ssh-host" value={ssh.host} onChange={e => setSsh({ host: e.target.value })} />
+                    </div>
+                    <div className="col-span-2 grid gap-2">
+                      <Label htmlFor="ssh-port">SSH Port</Label>
+                      <Input id="ssh-port" type="number" value={ssh.port} onChange={e => setSsh({ port: parseInt(e.target.value) || 22 })} />
+                    </div>
+                    <div className="col-span-3 grid gap-2">
+                      <Label htmlFor="ssh-username">SSH Username</Label>
+                      <Input id="ssh-username" value={ssh.username} onChange={e => setSsh({ username: e.target.value })} />
+                    </div>
+                    <div className="col-span-3 grid gap-2">
+                      <Label htmlFor="ssh-password">SSH Password</Label>
+                      <Input id="ssh-password" type="password" value={ssh.password ?? ''} onChange={e => setSsh({ password: e.target.value })} />
+                    </div>
+                    <div className="col-span-6 grid gap-2">
+                      <Label htmlFor="ssh-key">Private key path (optional)</Label>
+                      <Input id="ssh-key" value={ssh.private_key_path ?? ''} onChange={e => setSsh({ private_key_path: e.target.value })} placeholder="/Users/name/.ssh/id_ed25519" />
+                    </div>
+                  </>
+                )}
               </div>
             )}
 

@@ -2,10 +2,11 @@ import random
 import string
 import datetime
 import json
+import uuid
 from sqlalchemy import text, inspect
 from google import genai
 from models import ConnectionConfig
-from database import get_engine
+from database import get_engine, read_only_block, READ_ONLY_ERROR
 from typing import Dict, Any, List
 
 def get_generation_strategy(config: ConnectionConfig, table_name: str, api_key: str, model_name: str) -> Dict[str, Any]:
@@ -126,7 +127,21 @@ def generate_semantic_value(semantic_type: str):
     
     return "Sample Data"
 
+MAX_HYDRATE_ROWS = 100_000
+
+def _is_db_generated(column: Dict[str, Any], dialect_type: str, pk_columns: List[str]) -> bool:
+    """True when the database fills this primary key column by itself."""
+    if column.get('default') is not None or column.get('identity') or column.get('autoincrement') is True:
+        return True
+    # SQLite: a lone INTEGER PRIMARY KEY is the rowid
+    return dialect_type == 'sqlite' and len(pk_columns) == 1 and str(column['type']).upper() == 'INTEGER'
+
 def hydrate_table(config: ConnectionConfig, table_name: str, count: int, api_key: str, model_name: str) -> Dict[str, Any]:
+    if read_only_block(config):
+        return {"success": False, "error": READ_ONLY_ERROR}
+    if not 1 <= count <= MAX_HYDRATE_ROWS:
+        return {"success": False, "error": f"Row count must be between 1 and {MAX_HYDRATE_ROWS}."}
+
     engine = get_engine(config)
     inspector = inspect(engine)
     
@@ -155,21 +170,33 @@ def hydrate_table(config: ConnectionConfig, table_name: str, count: int, api_key
     # 3. Generate Data
     columns = inspector.get_columns(table_name)
     data_to_insert = []
+
+    # get_columns() doesn't flag primary keys on PostgreSQL/MySQL
+    pk_columns = inspector.get_pk_constraint(table_name).get('constrained_columns') or []
+    next_ids = {}
+    with engine.connect() as conn:
+        for col in columns:
+            cname = col['name']
+            if (cname in pk_columns and cname not in fk_values and 'int' in str(col['type']).lower()
+                    and not _is_db_generated(col, config.type, pk_columns)):
+                next_ids[cname] = (conn.execute(text(f"SELECT MAX({cname}) FROM {table_name}")).scalar() or 0) + 1
     
-    for _ in range(count):
+    for index in range(count):
         row = {}
         for col in columns:
             cname = col['name']
             
-            # Skip auto-increment PKs if possible (or let DB handle it)
-            # Simple check: if it's primary key and it's not in strategy or FKs, skip it
-            is_pk = col.get('primary_key', False)
-            
-            if cname in fk_values:
+            if cname in pk_columns and cname not in fk_values:
+                # Never use generated mock data for keys: it collides
+                if cname in next_ids:
+                    row[cname] = next_ids[cname] + index
+                elif not _is_db_generated(col, config.type, pk_columns):
+                    row[cname] = str(uuid.uuid4())[:getattr(col['type'], 'length', None) or 36]
+            elif cname in fk_values:
                 row[cname] = random.choice(fk_values[cname])
             elif cname in strategy:
                 row[cname] = generate_semantic_value(strategy[cname])
-            elif not is_pk:
+            else:
                 # Fallback for columns not in strategy
                 if 'int' in str(col['type']).lower(): row[cname] = random.randint(1, 100)
                 else: row[cname] = "Data"

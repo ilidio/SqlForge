@@ -2,6 +2,8 @@ import os
 import time
 import json
 import subprocess
+import re
+import sqlite3
 from datetime import datetime
 import database
 from models import ConnectionConfig
@@ -9,8 +11,32 @@ import internal_db
 
 BACKUP_DIR = os.path.join(internal_db.get_data_dir(), "backups")
 
+_OWN_TRANSACTION = re.compile(
+    r"^\s*BEGIN(\s+(DEFERRED|IMMEDIATE|EXCLUSIVE))?(\s+TRANSACTION)?\s*;", re.IGNORECASE | re.MULTILINE
+)
+
+def _read_only_error():
+    return {"status": "error", "message": database.READ_ONLY_ERROR}
+
+def _execute_sqlite_script(config: ConnectionConfig, sql: str):
+    """sqlite3 runs one statement per execute(); scripts need executescript()."""
+    raw = database.get_engine(config).raw_connection()
+    try:
+        db = raw.driver_connection
+        if not _OWN_TRANSACTION.search(sql):
+            sql = f"BEGIN;\n{sql}\n;COMMIT;"
+        try:
+            db.executescript(sql)
+        except Exception:
+            db.rollback()
+            raise
+    finally:
+        raw.close()
+
 def execute_sql_file(config: ConnectionConfig, file_path: str):
     """Executes a SQL file against the target connection."""
+    if database.read_only_block(config):
+        return _read_only_error()
     if not os.path.exists(file_path):
         return {"status": "error", "message": "File not found"}
     
@@ -21,6 +47,10 @@ def execute_sql_file(config: ConnectionConfig, file_path: str):
         # Split by semicolon for basic execution if needed, 
         # or use engine.execute(text(sql)) for the whole block
         # For large dumps, we might need a more robust parser or use CLI tools.
+        if config.type == 'sqlite':
+            _execute_sqlite_script(config, sql)
+            return {"status": "success", "message": "SQL file executed successfully"}
+
         from sqlalchemy import text
         engine = database.get_engine(config)
         with engine.begin() as conn:
@@ -34,6 +64,8 @@ def execute_sql_file(config: ConnectionConfig, file_path: str):
 
 def execute_redis_commands(config: ConnectionConfig, file_path: str):
     """Executes a file containing Redis commands (one per line)."""
+    if database.read_only_block(config):
+        return _read_only_error()
     if not os.path.exists(file_path):
         return {"status": "error", "message": "File not found"}
     
@@ -53,6 +85,20 @@ def execute_redis_commands(config: ConnectionConfig, file_path: str):
         return {"status": "success", "message": "Redis commands executed successfully"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
+
+def _copy_sqlite(source_path: str, target_path: str):
+    """Consistent copy through SQLite's backup API (includes WAL contents)."""
+    if not os.path.isfile(source_path):
+        raise FileNotFoundError(f"SQLite database not found: {source_path}")
+    source = sqlite3.connect(source_path)
+    try:
+        target = sqlite3.connect(target_path)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+    finally:
+        source.close()
 
 def backup_database(config: ConnectionConfig, output_dir: str = BACKUP_DIR, incremental: bool = False, native: bool = True):
     """
@@ -107,9 +153,8 @@ def backup_database(config: ConnectionConfig, output_dir: str = BACKUP_DIR, incr
                     os.makedirs(inc_folder, exist_ok=True)
                     return logical_json_backup(config, inc_folder, incremental=True)
                 # Full backup: fast binary file copy
-                import shutil
                 sqlite_path = os.path.join(backup_folder, "backup.db")
-                shutil.copy2(config.filepath, sqlite_path)
+                _copy_sqlite(config.filepath, sqlite_path)
                 report["file_path"] = sqlite_path
                 # Populate tables list so callers can inspect what was backed up
                 try:
@@ -180,26 +225,54 @@ def logical_json_backup(config: ConnectionConfig, backup_path: str, incremental:
 
 def restore_database(config: ConnectionConfig, backup_path: str):
     """Restores a database from a backup file/folder."""
+    if database.read_only_block(config):
+        return _read_only_error()
+
+    def error(message):
+        return {"status": "error", "message": message}
+
     try:
         if backup_path.endswith(".sql"):
             return execute_sql_file(config, backup_path)
-        
+
+        if not os.path.exists(backup_path):
+            return error("Backup not found")
+
+        if os.path.isdir(backup_path) and config.type != 'mongodb':
+            return error("Restoring logical JSON backup folders is not supported. Import each table from its JSON file.")
+
         # Handle native formats
         if config.type == 'postgresql':
             env = os.environ.copy()
             if config.password: env["PGPASSWORD"] = config.password
-            cmd = ["psql", "-h", config.host, "-p", str(config.port), "-U", config.username, "-d", config.database, "-f", backup_path]
+            cmd = ["psql", "-v", "ON_ERROR_STOP=1", "-h", config.host, "-p", str(config.port), "-U", config.username, "-d", config.database, "-f", backup_path]
             subprocess.run(cmd, env=env, check=True)
-            
+
         elif config.type == 'mysql':
             cmd = ["mysql", "-h", config.host, "-P", str(config.port), "-u", config.username, f"-p{config.password}", config.database, "-e", f"source {backup_path}"]
             subprocess.run(cmd, check=True)
-            
+
         elif config.type == 'mongodb':
+            if any(name.endswith(".json") for name in (os.listdir(backup_path) if os.path.isdir(backup_path) else [backup_path])):
+                return error("Restoring logical JSON backups is not supported. Import each collection from its JSON file.")
             cmd = ["mongorestore", "--host", config.host, "--port", str(config.port), "--db", config.database, backup_path]
             if config.username: cmd += ["--username", config.username, "--password", config.password]
             subprocess.run(cmd, check=True)
-            
+
+        elif config.type == 'sqlite':
+            with open(backup_path, "rb") as f:
+                if f.read(16) != b"SQLite format 3\x00":
+                    return error("Not a SQLite database file")
+            if os.path.exists(config.filepath) and os.path.samefile(backup_path, config.filepath):
+                return error("The backup file is the database itself")
+            _copy_sqlite(backup_path, config.filepath)
+
+        elif config.type == 'redis':
+            return error("Redis .rdb restore is not supported: stop the server, replace its dump.rdb and start it again.")
+
+        else:
+            return error(f"Restore is not supported for {config.type} with this file")
+
         return {"status": "success", "message": "Restore completed"}
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        return error(str(e))

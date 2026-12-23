@@ -9,6 +9,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 import { cn } from '@/lib/utils';
 import { getInferredTable } from '@/lib/inferTable';
+import { queryError } from '@/lib/queryResult';
 import { IndexAdvisor } from './IndexAdvisor';
 import { VisualExplain } from './VisualExplain';
 import { BenchmarkDialog } from './BenchmarkDialog';
@@ -49,6 +50,12 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
   const [executedSql, setExecutedSql] = useState(''); // SQL that produced `result`
   const [loading, setLoading] = useState(false);
   const activeQueryIdRef = useRef<string | null>(null);
+  const completionRef = useRef<{ dispose: () => void } | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const [cancelling, setCancelling] = useState(false);
   const [withAnalyze, setWithAnalyze] = useState(false);
   const [history, setHistory] = useState<{sql: string, timestamp: number}[]>([]);
@@ -115,6 +122,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
     if (!monaco) return;
     try {
       const tables = await api.getTables(connectionId);
+      if (!mountedRef.current) return;
       // Basic suggestion generation
       const suggestions = tables.map((t: any) => ({
         label: t.name,
@@ -123,8 +131,9 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
         detail: t.type
       }));
 
-      // Register completion provider
-      monaco.languages.registerCompletionItemProvider('sql', {
+      // Replace this tab's provider instead of stacking a new one
+      completionRef.current?.dispose();
+      completionRef.current = monaco.languages.registerCompletionItemProvider('sql', {
         provideCompletionItems: (model: any, position: any) => {
           const word = model.getWordUntilPosition(position);
           const range = {
@@ -149,6 +158,10 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
     if (monaco) {
         fetchSchemaForAutocomplete();
     }
+    return () => {
+        completionRef.current?.dispose();
+        completionRef.current = null;
+    };
   }, [monaco, fetchSchemaForAutocomplete]);
 
   const runQuery = async (querySql: string = sql) => {
@@ -161,7 +174,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
       const res = await api.runQuery(connectionId, querySql, undefined, queryId);
       setExecutedSql(querySql);
       setResult(res);
-      if (!res.error) {
+      if (!queryError(res)) {
           saveToHistory(querySql);
           if (res.truncated) {
               toast.warning(`Result truncated to the first ${res.row_limit ?? res.rows.length} rows`, {

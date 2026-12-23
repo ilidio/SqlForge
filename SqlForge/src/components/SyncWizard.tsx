@@ -19,24 +19,31 @@ export default function SyncWizard({ open, onOpenChange, mode }: SyncWizardProps
     const [targetId, setTargetId] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
     const [diffResult, setDiffResult] = useState<string | null>(null);
+    const [diffFailed, setDiffFailed] = useState(false);
 
     useEffect(() => {
         if (open) {
             api.getConnections().then(setConnections);
             setStep(1);
+            setSourceId(null);
+            setTargetId(null);
             setDiffResult(null);
         }
-    }, [open]);
+    }, [open, mode]);
 
     const handleCompare = async () => {
         if (!sourceId || !targetId) return;
         setLoading(true);
         setStep(3);
+        setDiffResult(null);
+        setDiffFailed(false);
         try {
             const result = await api.diffSchemas(sourceId, targetId, mode);
             setDiffResult(result.sql);
+            setDiffFailed(result.sql.startsWith('-- Error'));
         } catch (e: any) {
             setDiffResult(`-- Error: ${e.response?.data?.detail || e.message}`);
+            setDiffFailed(true);
         } finally {
             setLoading(false);
         }
@@ -51,7 +58,7 @@ export default function SyncWizard({ open, onOpenChange, mode }: SyncWizardProps
                 toast.success(result.message);
                 onOpenChange(false);
             } else {
-                toast.info(result.message);
+                toast.error(result.message || (result as { error?: string }).error || 'Synchronization failed');
             }
         } catch (e: any) {
             toast.error(`Error: ${e.response?.data?.detail || e.message}`);
@@ -108,7 +115,7 @@ export default function SyncWizard({ open, onOpenChange, mode }: SyncWizardProps
                                 {connections.map(c => (
                                     <button 
                                         key={c.id}
-                                        onClick={() => setSourceId(c.id!)}
+                                        onClick={() => { setSourceId(c.id!); if (targetId === c.id) setTargetId(null); }}
                                         className={cn(
                                             "flex items-center gap-3 p-4 rounded-xl border transition-all text-left",
                                             sourceId === c.id ? "border-primary bg-primary/5 ring-2 ring-primary/20" : "hover:border-primary/50"
@@ -161,6 +168,11 @@ export default function SyncWizard({ open, onOpenChange, mode }: SyncWizardProps
                                 </div>
                             ) : (
                                 <div className="space-y-4">
+                                    {diffFailed ? (
+                                    <div className="bg-destructive/10 border border-destructive/20 p-3 rounded-lg text-destructive text-sm font-bold">
+                                        Comparison failed. Nothing can be executed.
+                                    </div>
+                                    ) : (
                                     <div className="flex items-center justify-between bg-emerald-500/10 border border-emerald-500/20 p-3 rounded-lg">
                                         <div className="flex items-center gap-2 text-emerald-600 text-sm font-bold">
                                             <ShieldCheck size={18} />
@@ -168,6 +180,7 @@ export default function SyncWizard({ open, onOpenChange, mode }: SyncWizardProps
                                         </div>
                                         <span className="text-[10px] uppercase font-bold text-emerald-600/70">Ready to deploy</span>
                                     </div>
+                                    )}
                                     <div className="bg-muted/30 border rounded-lg overflow-hidden">
                                         <div className="px-3 py-2 bg-muted/50 border-b flex items-center justify-between">
                                             <span className="text-[10px] font-bold uppercase text-muted-foreground flex items-center gap-1.5">
@@ -194,7 +207,7 @@ export default function SyncWizard({ open, onOpenChange, mode }: SyncWizardProps
                             <Button 
                                 className="bg-emerald-600 hover:bg-emerald-700 gap-2" 
                                 onClick={handleExecute}
-                                disabled={loading}
+                                disabled={loading || diffFailed}
                             >
                                 {loading ? <RefreshCw className="animate-spin" size={14} /> : <>Execute Plan <Zap size={14} /></>}
                             </Button>

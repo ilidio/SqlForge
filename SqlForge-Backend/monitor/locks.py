@@ -1,5 +1,5 @@
 from sqlalchemy import text
-from database import get_engine
+from database import get_engine, read_only_block, READ_ONLY_ERROR
 from models import ConnectionConfig
 
 def get_lock_tree(config: ConnectionConfig) -> dict:
@@ -124,13 +124,16 @@ def get_lock_tree(config: ConnectionConfig) -> dict:
     return {"nodes": list(nodes.values()), "edges": edges}
 
 def kill_session(config: ConnectionConfig, pid: str) -> dict:
+    if read_only_block(config):
+        return {"success": False, "error": READ_ONLY_ERROR}
     engine = get_engine(config)
     try:
         with engine.connect() as conn:
             if config.type == 'postgresql':
                 # Use pg_terminate_backend
                 stmt = text("SELECT pg_terminate_backend(:pid)")
-                conn.execute(stmt, {"pid": int(pid)})
+                if conn.execute(stmt, {"pid": int(pid)}).scalar() is False:
+                    return {"success": False, "error": f"Session {pid} was not terminated."}
                 return {"success": True, "message": f"Session {pid} terminated."}
             
             elif config.type == 'mysql':

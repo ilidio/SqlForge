@@ -5,6 +5,9 @@ import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { api } from '../api';
+import { queryError } from '@/lib/queryResult';
+import { previewSql, type BatchOperation } from '@/lib/sqlPreview';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Checkbox } from '@/components/ui/checkbox';
 
 interface Props {
@@ -43,12 +46,15 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
   const [hasClipboardData, setHasClipboardData] = useState(false);
   const [editValue, setEditValue] = useState<string>('');
   const [applying, setApplying] = useState(false);
+  // Operations awaiting the user's confirmation; nothing runs until then.
+  const [pending, setPending] = useState<{ kind: 'apply' | 'paste', operations: BatchOperation[] } | null>(null);
 
   useEffect(() => {
     setChanges({});
     setDeletedRows(new Set());
     setSelectedRows(new Set());
     setEditingCell(null);
+    setPending(null);
     setHasClipboardData(!!localStorage.getItem('sqlforge_clipboard'));
   }, [data]);
 
@@ -67,7 +73,7 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
       toast.success(`${rowsToCopy.length} rows copied to local buffer.`);
   };
 
-  const handlePasteRows = async () => {
+  const handlePasteRows = () => {
       if (!connectionId || !tableName) {
           toast.warning("Select a target table first.");
           return;
@@ -79,25 +85,12 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
       }
       try {
           const { data: buffer } = JSON.parse(raw);
-          setApplying(true);
-          const operations = buffer.map((row: any) => ({
-              type: 'insert',
-              table: tableName,
-              data: row
-          }));
-          
-          const res = await api.runBatchQueries(connectionId, operations);
-          const errors = res.results.filter((r: any) => !r.success);
-          if (errors.length > 0) {
-              toast.error(`Failed to paste some rows: ${errors[0].error}`);
-          } else {
-              toast.success(`Successfully pasted ${buffer.length} rows into ${tableName}!`);
-              onRefresh?.();
-          }
+          setPending({
+              kind: 'paste',
+              operations: buffer.map((row: Record<string, unknown>) => ({ type: 'insert', table: tableName, data: row }))
+          });
       } catch (e: any) {
           toast.error("Paste failed: " + e.message);
-      } finally {
-          setApplying(false);
       }
   };
 
@@ -130,47 +123,51 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
     }
   }));
 
-  const handleApplyChanges = async () => {
+  const handleApplyChanges = () => {
     if (!connectionId || !tableName || !data) return;
-    setApplying(true);
-    
-    try {
-        const operations: any[] = [];
-        Array.from(deletedRows).forEach(rowIndex => {
-            const originalRow = data.rows[rowIndex];
-            operations.push({ type: 'delete', table: tableName, where: originalRow });
+    const operations: BatchOperation[] = [];
+    Array.from(deletedRows).forEach(rowIndex => {
+        operations.push({ type: 'delete', table: tableName, where: data.rows[rowIndex] });
+    });
+
+    const rowIndices = new Set(Object.keys(changes).map(k => k.split('-')[0]));
+    for (const idxStr of Array.from(rowIndices)) {
+        const rowIndex = parseInt(idxStr);
+        if (deletedRows.has(rowIndex)) continue;
+
+        const updates: Record<string, unknown> = {};
+        Object.keys(changes).forEach(key => {
+            const [r, col] = key.split('-');
+            if (parseInt(r) === rowIndex) {
+                updates[col] = changes[key];
+            }
         });
 
-        const rowIndices = new Set(Object.keys(changes).map(k => k.split('-')[0]));
-        for (const idxStr of Array.from(rowIndices)) {
-            const rowIndex = parseInt(idxStr);
-            if (deletedRows.has(rowIndex)) continue;
-            
-            const originalRow = data.rows[rowIndex];
-            const updates: Record<string, any> = {};
-            Object.keys(changes).forEach(key => {
-                const [r, col] = key.split('-');
-                if (parseInt(r) === rowIndex) {
-                    updates[col] = changes[key];
-                }
-            });
-
-            if (Object.keys(updates).length > 0) {
-                operations.push({ type: 'update', table: tableName, data: updates, where: originalRow });
-            }
+        if (Object.keys(updates).length > 0) {
+            operations.push({ type: 'update', table: tableName, data: updates, where: data.rows[rowIndex] });
         }
+    }
 
-        if (operations.length > 0) {
-            const res = await api.runBatchQueries(connectionId, operations);
-            const errors = res.results.filter(r => !r.success);
-            if (errors.length > 0) {
-                toast.error(`Failed to apply changes: ${errors[0].error}`);
-            } else {
-                toast.success("Changes applied successfully!");
-                setChanges({});
-                setDeletedRows(new Set());
-                onRefresh?.();
-            }
+    if (operations.length > 0) setPending({ kind: 'apply', operations });
+  };
+
+  const executePending = async () => {
+    if (!pending) return;
+    const { kind, operations } = pending;
+    setPending(null);
+    setApplying(true);
+    try {
+        const res = await api.runBatchQueries(connectionId, operations);
+        const errors = res.results.filter(r => !r.success);
+        if (errors.length > 0) {
+            toast.error(`${kind === 'paste' ? 'Failed to paste rows' : 'Failed to apply changes'}: ${errors[0].error}`);
+        } else {
+            toast.success(kind === 'paste'
+                ? `Successfully pasted ${operations.length} rows into ${tableName}!`
+                : "Changes applied successfully!");
+            setChanges({});
+            setDeletedRows(new Set());
+            onRefresh?.();
         }
     } catch (e: any) {
         toast.error(`Error: ${e.message}`);
@@ -229,7 +226,7 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
     );
   }
 
-  if (data.error) {
+  if (queryError(data)) {
       return (
         <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-destructive/5">
             <AlertCircle size={32} className="mb-4 text-destructive opacity-80" />
@@ -289,6 +286,24 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
               </div>
           </div>
       )}
+
+      <Dialog open={!!pending} onOpenChange={(open) => !open && setPending(null)}>
+          <DialogContent className="max-w-2xl">
+              <DialogHeader>
+                  <DialogTitle>Review changes</DialogTitle>
+                  <DialogDescription>
+                      {pending?.operations.length} statement(s) will run against {tableName} in a single transaction.
+                  </DialogDescription>
+              </DialogHeader>
+              <pre className="bg-muted p-3 rounded-md text-[11px] font-mono max-h-[300px] overflow-auto">
+                  {pending && previewSql(pending.operations)}
+              </pre>
+              <DialogFooter>
+                  <Button variant="ghost" size="sm" onClick={() => setPending(null)}>Cancel</Button>
+                  <Button size="sm" onClick={executePending}>Execute</Button>
+              </DialogFooter>
+          </DialogContent>
+      </Dialog>
 
       <ScrollArea className="flex-1" ref={scrollAreaRef}>
         <table className="w-full text-left border-collapse text-xs whitespace-nowrap font-mono">

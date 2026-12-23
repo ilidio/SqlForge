@@ -1,6 +1,12 @@
 import sys
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
-from fastapi.responses import StreamingResponse
+import os
+import re
+import hmac
+import logging
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Header, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import uuid
 from typing import List, Dict, Any
@@ -24,16 +30,57 @@ from monitor import locks
 from monitor.health import HealthAuditor
 from monitor.manager import MonitorManager
 from pro import benchmark
+from pro import backup
 
 app = FastAPI(title="SqlForge API")
 
+# The API hands out decrypted credentials and runs arbitrary SQL, so only the
+# app itself may call it from a browser context.
+ALLOWED_ORIGINS = {
+    "http://localhost:5173", "http://127.0.0.1:5173",  # Vite dev server
+    "http://localhost:8000", "http://127.0.0.1:8000",  # the API's own /docs
+}
+FILE_ORIGINS = {"null", "file://"}
+
+
+@app.middleware("http")
+async def check_origin(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in ALLOWED_ORIGINS:
+        # "null"/"file://" is the packaged Electron app, but "null" is also any sandboxed
+        # iframe, so it must prove itself with the token Electron generated.
+        allowed = origin in FILE_ORIGINS
+        if allowed and request.method != "OPTIONS":
+            expected = os.environ.get("SQLFORGE_TOKEN", "")
+            given = request.headers.get("x-sqlforge-token", "")
+            allowed = bool(expected) and hmac.compare_digest(given.encode(), expected.encode())
+        if not allowed:
+            return JSONResponse({"detail": "Origin not allowed"}, status_code=403)
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], 
-    allow_credentials=True,
+    allow_origins=sorted(ALLOWED_ORIGINS | FILE_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Rejects DNS-rebinding requests that reach us under an attacker's host name
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+
+
+class RedactApiKey(logging.Filter):
+    """Keeps API keys passed as query parameters out of the access log."""
+
+    def filter(self, record):
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                re.sub(r"(api_key=)[^&\s]+", r"\1***", a) if isinstance(a, str) else a for a in record.args
+            )
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(RedactApiKey())
 
 @app.on_event("startup")
 def startup_event():
@@ -45,9 +92,10 @@ def read_root():
     return {"status": "ok", "app": "SqlForge"}
 
 @app.get("/ai/briefing", response_model=briefing.SessionSummary)
-def get_daily_briefing(api_key: str = None, model: str = "gemini-1.5-flash"):
-    # Allow passing key via query param for simplicity in frontend
-    return briefing.generate_daily_briefing(api_key, model)
+def get_daily_briefing(api_key: str = None, model: str = "gemini-1.5-flash",
+                       x_gemini_api_key: str = Header(None)):
+    # Prefer the header; the query param is kept for older clients
+    return briefing.generate_daily_briefing(x_gemini_api_key or api_key, model)
 
 # --- Automation / Scheduling Endpoints ---
 
@@ -59,7 +107,12 @@ def get_scheduled_tasks():
 def create_scheduled_task(task: Dict[str, Any]):
     if not task.get("id"):
         task["id"] = str(uuid.uuid4())
-    
+
+    try:
+        scheduler.build_trigger(task["schedule_config"])
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid schedule: {e}")
+
     internal_db.save_scheduled_task(task)
     scheduler.reload_jobs() # Refresh scheduler
     return task
@@ -81,8 +134,8 @@ def run_task_manually(task_id: str):
     # If it is long, the client should probably use a background trigger.
     # For now, synchronous execution for simplicity of feedback.
     try:
-        scheduler.execute_task(task_id)
-        return {"status": "triggered"}
+        status = scheduler.execute_task(task_id)
+        return {"status": "error" if status == "error" else "triggered"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -109,18 +162,21 @@ def save_connection(config: ConnectionConfig):
     # Drop any cached engine for this id - if this was an edit (new host,
     # password, etc.) the old pooled connection is now stale.
     database.dispose_engine(config.id)
+    database.tunnel_manager.stop_tunnel(config.id)
     return config
 
 @app.delete("/connections/{conn_id}")
 def delete_connection_endpoint(conn_id: str):
     internal_db.delete_connection(conn_id)
     database.dispose_engine(conn_id)
+    database.tunnel_manager.stop_tunnel(conn_id)
     return {"status": "deleted"}
 
 @app.delete("/connections")
 def delete_all_connections_endpoint():
     internal_db.delete_all_connections()
     database.dispose_all_engines()
+    database.tunnel_manager.stop_all()
     return {"status": "all deleted"}
 
 @app.get("/connections/discover")
@@ -150,7 +206,6 @@ def discover_local_databases():
         1521: "oracle"
     }
     
-    discovered = []
     for port, db_type in common_ports.items():
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(0.1) # Fast scan
@@ -263,6 +318,8 @@ def run_query_benchmark(request: Dict[str, Any]):
     config = internal_db.get_connection(conn_id)
     if not config:
         raise HTTPException(status_code=404, detail="Connection not found")
+    if database.read_only_block(config) and database.is_mutating_sql(sql, config.type):
+        raise HTTPException(status_code=403, detail=database.READ_ONLY_ERROR)
         
     return benchmark.run_benchmark(config, sql, concurrency, duration)
 
@@ -302,6 +359,8 @@ def run_restore(request: Dict[str, Any]):
     config = internal_db.get_connection(conn_id)
     if not config:
         raise HTTPException(status_code=404, detail="Connection not found")
+    if database.read_only_block(config):
+        return {"status": "error", "message": database.READ_ONLY_ERROR}
         
     return backup.restore_database(config, backup_path)
 
@@ -314,6 +373,8 @@ def execute_db_script(request: Dict[str, Any]):
     config = internal_db.get_connection(conn_id)
     if not config:
         raise HTTPException(status_code=404, detail="Connection not found")
+    if database.read_only_block(config):
+        return {"status": "error", "message": database.READ_ONLY_ERROR}
         
     if config.type == 'redis':
         return backup.execute_redis_commands(config, file_path)
@@ -379,7 +440,10 @@ def remove_favorite(fav_id: str):
     return {"status": "deleted"}
 
 @app.get("/ai/models")
-def list_ai_models(api_key: str):
+def list_ai_models(api_key: str = None, x_gemini_api_key: str = Header(None)):
+    api_key = x_gemini_api_key or api_key
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Missing Gemini API key")
     try:
         client = genai.Client(api_key=api_key)
         models = []
@@ -626,7 +690,7 @@ async def import_table_data(
     
     content = await file.read()
     
-    result = database.import_data(config, table_name, content, format, mode)
+    result = await run_in_threadpool(database.import_data, config, table_name, content, format, mode)
     if not result["success"]:
         raise HTTPException(status_code=500, detail=result["error"])
         
@@ -646,6 +710,7 @@ def export_table_data(conn_id: str, table_name: str, format: str = "csv", masked
             "txt": "text/plain",
             "json": "application/json",
             "xml": "application/xml",
+            "sql": "application/sql",
             "excel": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "dbf": "application/x-dbf"
@@ -656,6 +721,8 @@ def export_table_data(conn_id: str, table_name: str, format: str = "csv", masked
             media_type=media_types.get(format, "text/plain"),
             headers={"Content-Disposition": f"attachment; filename={table_name}.{format}"}
         )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -669,4 +736,4 @@ if __name__ == "__main__":
         uvicorn.run(app, host="127.0.0.1", port=8000)
     else:
         # In development, reload is useful
-        uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+        uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)

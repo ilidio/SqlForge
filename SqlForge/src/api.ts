@@ -14,6 +14,16 @@ export interface ConnectionConfig {
   filepath?: string;
   environment?: 'development' | 'staging' | 'production' | null;
   read_only?: boolean;
+  ssh?: SSHConfig | null;
+}
+
+export interface SSHConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  username: string;
+  password?: string;
+  private_key_path?: string;
 }
 
 export interface ForeignKeyInfo {

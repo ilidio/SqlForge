@@ -1,3 +1,4 @@
+import json
 import time
 import logging
 import traceback
@@ -29,26 +30,33 @@ def reload_jobs():
     scheduler.remove_all_jobs()
     tasks = internal_db.get_scheduled_tasks()
     for task in tasks:
-        if task["enabled"]:
+        if not task["enabled"]:
+            continue
+        try:
             schedule_job(task)
+        except Exception as e:
+            # One bad definition must not leave the remaining tasks unscheduled
+            logger.error(f"Task {task.get('id')} not scheduled, invalid trigger: {e}")
+
+def build_trigger(schedule_config: Dict[str, Any]):
+    """Returns the APScheduler trigger (None if unscheduled); raises if invalid."""
+    options = {k: v for k, v in schedule_config.items() if k != "type"}
+    if schedule_config.get("type") == "cron":
+        # Cron string like "0 2 * * 0" (Every Sunday at 2am)
+        # or dict format keys
+        if "expression" in schedule_config:
+            return CronTrigger.from_crontab(schedule_config["expression"])
+        return CronTrigger(**options)
+    if schedule_config.get("type") == "interval":
+        return IntervalTrigger(**options)
+    return None
 
 def schedule_job(task: Dict[str, Any]):
     """
     Adds a job to the scheduler based on the task definition.
     """
     task_id = task["id"]
-    schedule_config = task["schedule_config"]
-    
-    trigger = None
-    if schedule_config.get("type") == "cron":
-        # Cron string like "0 2 * * 0" (Every Sunday at 2am)
-        # or dict format keys
-        if "expression" in schedule_config:
-            trigger = CronTrigger.from_crontab(schedule_config["expression"])
-        else:
-            trigger = CronTrigger(**{k: v for k, v in schedule_config.items() if k != "type"})
-    elif schedule_config.get("type") == "interval":
-        trigger = IntervalTrigger(**{k: v for k, v in schedule_config.items() if k != "type"})
+    trigger = build_trigger(task["schedule_config"])
     
     if trigger:
         scheduler.add_job(
@@ -58,6 +66,18 @@ def schedule_job(task: Dict[str, Any]):
             id=task_id,
             replace_existing=True
         )
+
+def failure_of(result: Any) -> str | None:
+    """Error message carried by a result that reports failure without raising."""
+    if not isinstance(result, dict):
+        return None
+    if result.get("status") == "error":
+        return str(result.get("message") or result.get("error") or "Task reported an error")
+    error = result.get("error")
+    # execute_query reports successful non-row statements through `error`
+    if "status" not in result and error and not str(error).startswith("Query executed successfully"):
+        return str(error)
+    return None
 
 def execute_task(task_id: str):
     """
@@ -85,6 +105,9 @@ def execute_task(task_id: str):
         else:
             status = "error"
             result = {"error": f"Unknown task type: {task['task_type']}"}
+
+        if failure_of(result):
+            status = "error"
             
     except Exception as e:
         status = "error"
@@ -95,7 +118,10 @@ def execute_task(task_id: str):
     
     # Update DB
     internal_db.update_task_last_run(task_id)
+    # Query rows may hold dates/decimals that json can't serialize
+    result = json.loads(json.dumps(result, default=str))
     internal_db.add_task_history(task_id, status, result, duration)
+    return status
 
 def run_backup_task(config: Dict[str, Any]):
     conn_id = config.get("connection_id")
@@ -148,6 +174,10 @@ def run_batch_task(config: Dict[str, Any]):
                 res = run_query_task(step_config)
             else:
                 res = {"error": f"Unknown step type {step_type}"}
+
+            failure = failure_of(res)
+            if failure:
+                raise RuntimeError(failure)
             
             step_results.append({"step": step.get("name"), "status": "success", "result": res})
             

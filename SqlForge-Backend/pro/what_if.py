@@ -1,5 +1,5 @@
 from sqlalchemy import text
-from database import get_engine
+from database import get_engine, read_only_block, is_mutating_sql, READ_ONLY_ERROR
 from models import ConnectionConfig
 import json
 import re
@@ -141,6 +141,13 @@ def _evaluate_mssql(config: ConnectionConfig, query_sql: str, index_ddl: str) ->
         return {"error": f"MSSQL What-If failed: {str(e)}"}
 
 def evaluate_virtual_index(config: ConnectionConfig, query_sql: str, index_ddl: str) -> dict:
+    # SQL Server creates a real (statistics-only) index; hypopg on PostgreSQL
+    # stays in memory, so there only the query itself has to be safe.
+    if read_only_block(config) and (
+        config.type == 'mssql' or is_mutating_sql(query_sql, config.type)
+    ):
+        return {"error": READ_ONLY_ERROR}
+
     support = check_virtual_index_support(config)
     if not support['supported']:
         return {"error": support['reason']}
