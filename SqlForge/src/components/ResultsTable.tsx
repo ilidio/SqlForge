@@ -9,6 +9,8 @@ import { queryError } from '@/lib/queryResult';
 import { previewSql, type BatchOperation } from '@/lib/sqlPreview';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Checkbox } from '@/components/ui/checkbox';
+import { rowsFromTsv, toTsv } from '@/lib/clipboard';
+import { errorMessage } from '@/lib/errors';
 
 interface Props {
   connectionId: string;
@@ -70,7 +72,9 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
           data: rowsToCopy
       }));
       setHasClipboardData(true);
-      toast.success(`${rowsToCopy.length} rows copied to local buffer.`);
+      // Also as TSV, so the rows paste straight into Excel / Google Sheets.
+      navigator.clipboard?.writeText(toTsv(data.columns, rowsToCopy)).catch(() => toast.warning("Could not write to the system clipboard."));
+      toast.success(`${rowsToCopy.length} rows copied.`);
   };
 
   const handlePasteRows = () => {
@@ -89,8 +93,22 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
               kind: 'paste',
               operations: buffer.map((row: Record<string, unknown>) => ({ type: 'insert', table: tableName, data: row }))
           });
-      } catch (e: any) {
-          toast.error("Paste failed: " + e.message);
+      } catch (e) {
+          toast.error("Paste failed: " + errorMessage(e));
+      }
+  };
+
+  const handlePasteSpreadsheet = async () => {
+      if (!tableName || !data) return;
+      try {
+          const rows = rowsFromTsv(await navigator.clipboard.readText(), data.columns);
+          if (rows.length === 0) {
+              toast.warning("The clipboard has no rows.");
+              return;
+          }
+          setPending({ kind: 'paste', operations: rows.map(row => ({ type: 'insert', table: tableName, data: row })) });
+      } catch (e) {
+          toast.error("Paste failed: " + errorMessage(e));
       }
   };
 
@@ -169,8 +187,8 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
             setDeletedRows(new Set());
             onRefresh?.();
         }
-    } catch (e: any) {
-        toast.error(`Error: ${e.message}`);
+    } catch (e) {
+        toast.error(`Error: ${errorMessage(e)}`);
     } finally {
         setApplying(false);
     }
@@ -193,7 +211,15 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
   const saveEdit = () => {
     if (editingCell) {
         const key = `${editingCell.rowIndex}-${editingCell.column}`;
-        setChanges(prev => ({ ...prev, [key]: editValue }));
+        const original = data?.rows[editingCell.rowIndex][editingCell.column];
+        setChanges(prev => {
+            const current = key in prev ? prev[key] : original;
+            // Leaving the editor without typing must not turn NULL into '' or stringify a value.
+            if (editValue === String(current ?? '')) return prev;
+            const next = { ...prev, [key]: editValue };
+            if (editValue === String(original ?? '') && original !== null) delete next[key];
+            return next;
+        });
         setEditingCell(null);
     }
   };
@@ -250,7 +276,7 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-background">
-      {(hasChanges || selectedRows.size > 0 || hasClipboardData) && (
+      {(hasChanges || selectedRows.size > 0 || hasClipboardData || tableName) && (
           <div className="bg-muted/30 border-b px-4 py-1.5 flex items-center justify-between animate-in fade-in slide-in-from-top-1 h-10">
               <div className="flex items-center gap-4">
                   {selectedRows.size > 0 && (
@@ -275,6 +301,11 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
                   {hasClipboardData && tableName && (
                       <Button variant="outline" size="sm" className="h-7 text-[10px] gap-1.5 text-primary border-primary/20 hover:bg-primary/5" onClick={handlePasteRows} disabled={applying}>
                           <ClipboardPaste size={12} /> Paste into {tableName}
+                      </Button>
+                  )}
+                  {tableName && (
+                      <Button variant="outline" size="sm" className="h-7 text-[10px] gap-1.5" onClick={handlePasteSpreadsheet} disabled={applying} title="Insert rows copied from Excel or Google Sheets">
+                          <ClipboardPaste size={12} /> Paste from spreadsheet
                       </Button>
                   )}
                   {hasChanges && (

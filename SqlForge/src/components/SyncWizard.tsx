@@ -1,3 +1,4 @@
+import { errorMessage } from '@/lib/errors';
 import React, { useState, useEffect } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -41,8 +42,8 @@ export default function SyncWizard({ open, onOpenChange, mode }: SyncWizardProps
             const result = await api.diffSchemas(sourceId, targetId, mode);
             setDiffResult(result.sql);
             setDiffFailed(result.sql.startsWith('-- Error'));
-        } catch (e: any) {
-            setDiffResult(`-- Error: ${e.response?.data?.detail || e.message}`);
+        } catch (e) {
+            setDiffResult(`-- Error: ${errorMessage(e)}`);
             setDiffFailed(true);
         } finally {
             setLoading(false);
@@ -60,8 +61,8 @@ export default function SyncWizard({ open, onOpenChange, mode }: SyncWizardProps
             } else {
                 toast.error(result.message || (result as { error?: string }).error || 'Synchronization failed');
             }
-        } catch (e: any) {
-            toast.error(`Error: ${e.response?.data?.detail || e.message}`);
+        } catch (e) {
+            toast.error(`Error: ${errorMessage(e)}`);
         } finally {
             setLoading(false);
         }

@@ -10,6 +10,13 @@ from sqlglot.dialects.dialect import Dialect
 from sqlglot.tokens import TokenType
 from models import ConnectionConfig, TableInfo, ColumnInfo, ForeignKeyInfo, TableSchema, AlterTableRequest, ColumnDefinition, IndexInfo
 import os
+from sqlalchemy import event
+from pymysql.constants import CLIENT
+from datetime import date
+import pymysql
+import dbf
+import ssl
+import ast
 import re
 import redis
 from pymongo import MongoClient
@@ -118,6 +125,28 @@ def _make_canceller(config: ConnectionConfig, engine, raw_conn):
                 _close_quietly(dbapi_conn)
         return kill
 
+    if config.type == 'mssql':
+        # pymssql can't cancel from another thread: end the session instead
+        try:
+            cursor = dbapi_conn.cursor()
+            cursor.execute("SELECT @@SPID")
+            spid = int(cursor.fetchone()[0])
+            cursor.close()
+        except Exception:
+            spid = None
+
+        def kill_session():
+            if spid is None:
+                return False
+            try:
+                # KILL is not allowed inside a transaction
+                with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as killer:
+                    killer.exec_driver_sql(f"KILL {spid}")
+                return True
+            except Exception:
+                return False  # typically missing ALTER ANY CONNECTION
+        return kill_session
+
     # sqlite3 has interrupt(); psycopg2 and oracledb have a thread-safe cancel()
     abort = getattr(dbapi_conn, "interrupt" if config.type == 'sqlite' else "cancel", None)
     if not callable(abort):
@@ -139,8 +168,8 @@ def cancel_query(query_id: str) -> bool:
             return False
         entry["cancelled"] = True
         canceller = entry["cancel"]
-    canceller()
-    return True
+    # None means "asked to stop"; False means the server could not be told to
+    return canceller() is not False
 
 
 def is_query_cancelled(query_id: str) -> bool:
@@ -328,6 +357,150 @@ tunnel_manager = TunnelManager()
 
 # --- SQL HANDLING ---
 
+# --- TLS ---
+
+def ssl_enabled(config: ConnectionConfig) -> bool:
+    return bool(config.ssl and config.ssl.enabled)
+
+
+def _check_ssl(config: ConnectionConfig) -> None:
+    """Rejects combinations that could not honour the requested mode."""
+    if config.ssl.mode == 'verify-full' and config.ssh and config.ssh.enabled:
+        raise ValueError("SSL mode 'verify-full' can't check the host name through an SSH tunnel. Use 'verify-ca'.")
+    if config.ssl.key_path and not config.ssl.cert_path:
+        raise ValueError("An SSL client key needs a client certificate.")
+
+
+def _ssl_context(config: ConnectionConfig) -> ssl.SSLContext:
+    _check_ssl(config)
+    context = ssl.create_default_context(cafile=config.ssl.ca_path or None)
+    if config.ssl.mode != 'verify-full':
+        context.check_hostname = False
+    if config.ssl.mode == 'require':
+        context.verify_mode = ssl.CERT_NONE
+    if config.ssl.cert_path:
+        context.load_cert_chain(config.ssl.cert_path, config.ssl.key_path or None)
+    return context
+
+
+def redis_tls(config: ConnectionConfig) -> Dict[str, Any]:
+    """Extra redis.Redis() keyword arguments for this connection."""
+    if not ssl_enabled(config):
+        return {}
+    _check_ssl(config)
+    options: Dict[str, Any] = {
+        "ssl": True,
+        "ssl_cert_reqs": "none" if config.ssl.mode == 'require' else "required",
+        "ssl_check_hostname": config.ssl.mode == 'verify-full',
+    }
+    for key, value in (("ssl_ca_certs", config.ssl.ca_path), ("ssl_certfile", config.ssl.cert_path),
+                       ("ssl_keyfile", config.ssl.key_path)):
+        if value:
+            options[key] = value
+    return options
+
+
+def mongo_tls(config: ConnectionConfig) -> Dict[str, Any]:
+    """Extra MongoClient() keyword arguments for this connection."""
+    if not ssl_enabled(config):
+        return {}
+    _check_ssl(config)
+    if config.ssl.key_path and config.ssl.key_path != config.ssl.cert_path:
+        raise ValueError("MongoDB needs the client certificate and key in one PEM file: set only the certificate path.")
+    options: Dict[str, Any] = {"tls": True}
+    if config.ssl.mode == 'require':
+        options["tlsAllowInvalidCertificates"] = True
+    if config.ssl.mode != 'verify-full':
+        options["tlsAllowInvalidHostnames"] = True
+    if config.ssl.ca_path:
+        options["tlsCAFile"] = config.ssl.ca_path
+    if config.ssl.cert_path:
+        options["tlsCertificateKeyFile"] = config.ssl.cert_path
+    return options
+
+
+def sql_connect_args(config: ConnectionConfig, local_port: int = None) -> Dict[str, Any]:
+    args: Dict[str, Any] = {}
+    if config.type in ('postgresql', 'mysql'):
+        args["connect_timeout"] = 5
+    if not ssl_enabled(config):
+        return args
+    _check_ssl(config)
+    if config.type == 'postgresql':
+        args["sslmode"] = config.ssl.mode
+        for key, value in (("sslrootcert", config.ssl.ca_path), ("sslcert", config.ssl.cert_path),
+                           ("sslkey", config.ssl.key_path)):
+            if value:
+                args[key] = value
+    elif config.type == 'mysql':
+        args["ssl"] = _ssl_context(config)
+    elif config.type == 'mssql':
+        if config.ssl.mode != 'require':
+            raise ValueError("SQL Server connections only support SSL mode 'require': this driver can't verify certificates.")
+        args["encryption"] = "require"
+    elif config.type == 'oracle':
+        host = "127.0.0.1" if local_port else config.host
+        args["dsn"] = f"tcps://{host}:{local_port or config.port}/{config.database}"
+        args["ssl_context"] = _ssl_context(config)
+        args["ssl_server_dn_match"] = config.ssl.mode == 'verify-full'
+    else:
+        raise ValueError(f"SSL is not supported for {config.type} connections.")
+    return args
+
+
+class _TLSMySQLConnection(pymysql.connections.Connection):
+    """PyMySQL silently continues in plain text when the server offers no TLS."""
+
+    def _request_authentication(self):
+        if not self.server_capabilities & CLIENT.SSL:
+            raise pymysql.err.OperationalError(2026, "SSL is required but the server does not support it")
+        super()._request_authentication()
+
+
+def _create_sql_engine(config: ConnectionConfig, local_port: int = None, **kwargs) -> Engine:
+    engine = create_engine(get_connection_url(config, local_port),
+                           connect_args=sql_connect_args(config, local_port), pool_pre_ping=True, **kwargs)
+    if config.type == 'mysql' and ssl_enabled(config):
+        @event.listens_for(engine, "do_connect")
+        def connect_with_tls(dialect, record, cargs, cparams):
+            return _TLSMySQLConnection(*cargs, **cparams)
+    return engine
+
+
+# --- IDENTIFIER QUOTING ---
+# Names are always validated first; quoting only makes reserved words and
+# mixed-case names work.
+
+def _is_reserved(preparer, name: str) -> bool:
+    return name.lower() in preparer.reserved_words
+
+
+def quote_name(engine: Engine, name: str) -> str:
+    """Quotes an existing identifier exactly as the database reports it."""
+    if name == name.lower() and not _is_reserved(engine.dialect.identifier_preparer, name):
+        return name  # validated, lower-case and not a keyword: nothing to protect
+    if engine.dialect.name == 'oracle' and name.islower():
+        # SQLAlchemy lower-cases Oracle's case-insensitive names
+        name = name.upper()
+    return engine.dialect.identifier_preparer.quote(name)
+
+
+def quote_new_name(engine: Engine, name: str) -> str:
+    """For names being created: quote reserved words only, so ordinary names
+    keep the server's usual case folding."""
+    return quote_name(engine, name) if _is_reserved(engine.dialect.identifier_preparer, name) else name
+
+
+def quote_table(engine: Engine, name: str) -> str:
+    """Like quote_name, but a mixed-case name typed by the user is only quoted
+    when a table or view with exactly that name exists."""
+    if name != name.lower() and not _is_reserved(engine.dialect.identifier_preparer, name):
+        inspector = inspect(engine)
+        if name not in inspector.get_table_names() + inspector.get_view_names():
+            return name
+    return quote_name(engine, name)
+
+
 def get_connection_url(config: ConnectionConfig, local_port: int = None) -> str:
     host = "127.0.0.1" if local_port else config.host
     port = local_port if local_port else config.port
@@ -371,6 +544,7 @@ def _engine_cache_key(config: ConnectionConfig, local_port: int = None) -> str:
         config.type, config.host or "", str(config.port or ""),
         config.username or "", config.password or "", config.database or "",
         config.filepath or "", str(local_port or ""),
+        config.ssl.model_dump_json() if config.ssl else "",
     ]
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
@@ -388,13 +562,7 @@ def get_engine(config: ConnectionConfig, **kwargs) -> Engine:
     # Callers that pass extra create_engine kwargs (e.g. a one-off isolation
     # level) want a dedicated engine, not a shared cached one.
     if kwargs:
-        url = get_connection_url(config, local_port)
-        connect_args = {}
-        if config.type == 'postgresql':
-            connect_args = {"connect_timeout": 5}
-        elif config.type == 'mysql':
-            connect_args = {"connect_timeout": 5}
-        return create_engine(url, connect_args=connect_args, pool_pre_ping=True, **kwargs)
+        return _create_sql_engine(config, local_port, **kwargs)
 
     cache_key = _engine_cache_key(config, local_port)
     with _engine_cache_lock:
@@ -402,14 +570,7 @@ def get_engine(config: ConnectionConfig, **kwargs) -> Engine:
         if cached is not None:
             return cached
 
-    url = get_connection_url(config, local_port)
-    connect_args = {}
-    if config.type == 'postgresql':
-        connect_args = {"connect_timeout": 5}
-    elif config.type == 'mysql':
-        connect_args = {"connect_timeout": 5}
-
-    engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True)
+    engine = _create_sql_engine(config, local_port)
 
     with _engine_cache_lock:
         # Guard against a concurrent request having built the same engine
@@ -464,7 +625,7 @@ def get_schema_context(config: ConnectionConfig) -> str:
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            r = redis.Redis(host=host, port=port, password=config.password or None, db=0, decode_responses=True)
+            r = redis.Redis(host=host, port=port, password=config.password or None, db=0, decode_responses=True, **redis_tls(config))
             keys = r.keys("*")[:20] # Sample 20 keys
             context = ["Redis Database", f"Total Keys: {len(r.keys('*'))}", "Sample Keys:"]
             for k in keys:
@@ -482,7 +643,7 @@ def get_schema_context(config: ConnectionConfig) -> str:
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            client = MongoClient(mongo_url(config, host, port), serverSelectionTimeoutMS=2000)
+            client = MongoClient(mongo_url(config, host, port), serverSelectionTimeoutMS=2000, **mongo_tls(config))
             db = client[config.database]
             collections = db.list_collection_names()
             context = ["MongoDB Database", f"Database: {config.database}", "Collections:"]
@@ -525,11 +686,11 @@ def test_connection(config: ConnectionConfig):
             port = tunnel.local_bind_port
 
         if config.type == 'redis':
-            r = redis.Redis(host=host, port=port, password=config.password or None, db=0, socket_connect_timeout=5)
+            r = redis.Redis(host=host, port=port, password=config.password or None, db=0, socket_connect_timeout=5, **redis_tls(config))
             r.ping()
             return True, "Connected to Redis successfully"
         elif config.type == 'mongodb':
-            client = MongoClient(mongo_url(config, host, port), serverSelectionTimeoutMS=5000)
+            client = MongoClient(mongo_url(config, host, port), serverSelectionTimeoutMS=5000, **mongo_tls(config))
             client.admin.command('ping')
             return True, "Connected to MongoDB successfully"
         else:
@@ -552,7 +713,7 @@ def get_tables(config: ConnectionConfig) -> list[TableInfo]:
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            r = redis.Redis(host=host, port=port, password=config.password or None, db=0)
+            r = redis.Redis(host=host, port=port, password=config.password or None, db=0, **redis_tls(config))
             try:
                 dbs_count = int(r.config_get("databases")["databases"])
             except:
@@ -560,7 +721,7 @@ def get_tables(config: ConnectionConfig) -> list[TableInfo]:
             
             items = []
             for i in range(dbs_count):
-                r_db = redis.Redis(host=host, port=port, password=config.password or None, db=i)
+                r_db = redis.Redis(host=host, port=port, password=config.password or None, db=i, **redis_tls(config))
                 if i == 0 or r_db.dbsize() > 0:
                     items.append(TableInfo(name=f"DB{i}", type="kv"))
             return items
@@ -576,7 +737,7 @@ def get_tables(config: ConnectionConfig) -> list[TableInfo]:
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            client = MongoClient(mongo_url(config, host, port), serverSelectionTimeoutMS=2000)
+            client = MongoClient(mongo_url(config, host, port), serverSelectionTimeoutMS=2000, **mongo_tls(config))
             
             # If database is "default" or empty, list all user databases
             if config.database in ["default", "", "admin", "local", "config"]:
@@ -658,7 +819,7 @@ def get_schema_details(config: ConnectionConfig) -> list[TableSchema]:
 
     if config.type == 'mongodb':
         try:
-            client = MongoClient(mongo_url(config, config.host, config.port), serverSelectionTimeoutMS=2000)
+            client = MongoClient(mongo_url(config, config.host, config.port), serverSelectionTimeoutMS=2000, **mongo_tls(config))
             db = client[config.database]
             schemas = []
             for col_name in db.list_collection_names():
@@ -757,7 +918,7 @@ def drop_object(config: ConnectionConfig, object_name: str, object_type: str):
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
             
-            r = redis.Redis(host=host, port=port, password=config.password or None, db=0)
+            r = redis.Redis(host=host, port=port, password=config.password or None, db=0, **redis_tls(config))
             if object_name.upper() == 'FLUSHDB':
                 r.flushdb()
                 return {"success": True, "error": None}
@@ -772,7 +933,7 @@ def drop_object(config: ConnectionConfig, object_name: str, object_type: str):
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            client = MongoClient(mongo_url(config, host, port))
+            client = MongoClient(mongo_url(config, host, port), **mongo_tls(config))
             db = client[config.database]
             if object_type == 'collection':
                 db.drop_collection(object_name)
@@ -789,6 +950,10 @@ def drop_object(config: ConnectionConfig, object_name: str, object_type: str):
     try:
         sql_type = validate_drop_type(sql_type)
         object_name = validate_identifier(object_name, "object name")
+        if sql_type in ('TABLE', 'VIEW'):
+            object_name = quote_table(engine, object_name)
+        else:
+            object_name = quote_new_name(engine, object_name)
         with engine.begin() as conn:
             stmt = text(f"DROP {sql_type} {object_name}")
             conn.execute(stmt)
@@ -808,7 +973,7 @@ def execute_batch_mutations(config: ConnectionConfig, operations: list[dict]):
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            r = redis.Redis(host=host, port=port, password=config.password or None, db=0)
+            r = redis.Redis(host=host, port=port, password=config.password or None, db=0, **redis_tls(config))
             pipe = r.pipeline()
             for op in operations:
                 if op['type'] == 'update':
@@ -836,7 +1001,7 @@ def execute_batch_mutations(config: ConnectionConfig, operations: list[dict]):
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
             
-            client = MongoClient(mongo_url(config, host, port))
+            client = MongoClient(mongo_url(config, host, port), **mongo_tls(config))
             db = client[config.database]
             
             bulk_ops = []
@@ -879,15 +1044,18 @@ def execute_batch_mutations(config: ConnectionConfig, operations: list[dict]):
                 for col in where.keys():
                     validate_identifier(col, "column name")
 
+                table = quote_table(engine, table)
+                col_sql = {col: quote_name(engine, col) for col in [*data, *where]}
+
                 if op_type == 'insert':
                     columns = list(data.keys())
                     placeholders = ", ".join([f":{col}" for col in columns])
-                    stmt = text(f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({placeholders})")
+                    stmt = text(f"INSERT INTO {table} ({', '.join(col_sql[c] for c in columns)}) VALUES ({placeholders})")
                     conn.execute(stmt, data)
                 elif op_type == 'update':
-                    set_clause = ", ".join([f"{col} = :{col}_val" for col in data.keys()])
+                    set_clause = ", ".join([f"{col_sql[col]} = :{col}_val" for col in data.keys()])
                     where_clause = " AND ".join([
-                        f"{col} IS NULL" if val is None else f"{col} = :{col}_where"
+                        f"{col_sql[col]} IS NULL" if val is None else f"{col_sql[col]} = :{col}_where"
                         for col, val in where.items()
                     ])
 
@@ -901,7 +1069,7 @@ def execute_batch_mutations(config: ConnectionConfig, operations: list[dict]):
 
                 elif op_type == 'delete':
                     where_clause = " AND ".join([
-                        f"{col} IS NULL" if val is None else f"{col} = :{col}_where"
+                        f"{col_sql[col]} IS NULL" if val is None else f"{col_sql[col]} = :{col}_where"
                         for col, val in where.items()
                     ])
                     params = {f"{k}_where": v for k, v in where.items() if v is not None}
@@ -917,8 +1085,31 @@ def execute_batch_mutations(config: ConnectionConfig, operations: list[dict]):
         # If any operation fails, the 'with engine.begin()' block rolls back EVERYTHING
         return [{"success": False, "error": str(e)}]
 
-def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None, query_id: str = None, timeout_seconds: float = None):
+MONGO_FIND_LIMIT = 50
+
+
+def parse_mongo_args(args_str: str) -> list:
+    """Parses the text between a MongoDB method's parentheses into its
+    positional arguments. Raises instead of guessing: an unreadable filter
+    must never turn into "match everything"."""
+    if not args_str.strip():
+        return []
+    for parse, source in ((json.loads, f"[{args_str}]"), (ast.literal_eval, f"[{args_str}]")):
+        try:
+            return parse(source)
+        except (ValueError, SyntaxError, TypeError):
+            continue
+    raise ValueError('Could not parse the arguments. Use JSON with quoted keys, e.g. find({"name": "ana"})')
+
+
+def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None, query_id: str = None, timeout_seconds: float = None, params: Dict[str, Any] = None):
     limit = max_rows if max_rows and max_rows > 0 else DEFAULT_MAX_QUERY_ROWS
+
+    if params:
+        if config.type in ('redis', 'mongodb'):
+            return {"columns": [], "rows": [], "error": f"Query parameters are not supported for {config.type}"}
+        if any(not isinstance(v, (str, int, float, bool, type(None))) for v in params.values()):
+            return {"columns": [], "rows": [], "error": "Query parameters must be text, numbers, booleans or null"}
 
 
     if config.type == 'redis':
@@ -937,7 +1128,7 @@ def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            r = redis.Redis(host=host, port=port, password=config.password or None, db=db_id, decode_responses=True)
+            r = redis.Redis(host=host, port=port, password=config.password or None, db=db_id, decode_responses=True, **redis_tls(config))
             
             # Intercept SQL-like select for Redis
             if actual_query.upper().startswith("SELECT"):
@@ -1006,7 +1197,6 @@ def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None
 
     if config.type == 'mongodb':
         try:
-            import ast
             host = config.host
             port = config.port
             if config.ssh and config.ssh.enabled:
@@ -1014,7 +1204,7 @@ def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            client = MongoClient(mongo_url(config, host, port), serverSelectionTimeoutMS=2000)
+            client = MongoClient(mongo_url(config, host, port), serverSelectionTimeoutMS=2000, **mongo_tls(config))
             
             query_str = query_str.strip()
             
@@ -1063,14 +1253,11 @@ def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None
                     method = method_area.split('(')[0]
                     args_str = method_area[method_area.find('(')+1:method_area.rfind(')')]
 
-            # Parse args
             try:
-                args = ast.literal_eval(args_str) if args_str.strip() else {}
-            except:
-                try:
-                    args = json.loads(args_str) if args_str.strip() else {}
-                except:
-                    args = {}
+                positional = parse_mongo_args(args_str)
+            except ValueError as e:
+                return {"columns": [], "rows": [], "error": str(e)}
+            args = positional[0] if positional else {}
 
             if method not in ("find", "aggregate", "count", "countDocuments"):
                 return {"columns": [], "rows": [], "error": f"Unsupported MongoDB method: {method}"}
@@ -1083,28 +1270,32 @@ def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None
                 ):
                     return {"columns": [], "rows": [], "error": READ_ONLY_ERROR}
 
+            row_cap = limit
             if method == "aggregate":
-                cursor = db[col_name].aggregate(args if isinstance(args, list) else [args])
+                cursor = db[col_name].aggregate(args if isinstance(args, list) else positional or [{}])
             elif method in ("count", "countDocuments"):
                 count = db[col_name].count_documents(args)
                 return {"columns": ["count"], "rows": [{"count": count}], "error": None}
             else:
-                cursor = db[col_name].find(args).limit(min(50, limit))
+                row_cap = min(MONGO_FIND_LIMIT, limit)
+                # one extra document tells us whether there were more
+                cursor = db[col_name].find(*(positional[:2] or [{}])).limit(row_cap + 1)
 
             rows = []
             truncated = False
             for i, doc in enumerate(cursor):
-                if i >= limit:
+                if i >= row_cap:
                     truncated = True
                     break
-                doc['_id'] = str(doc['_id'])
+                if '_id' in doc:
+                    doc['_id'] = str(doc['_id'])
                 rows.append(doc)
 
             if not rows:
                 return {"columns": [], "rows": [], "error": f"No documents found in {db_name}.{col_name}"}
 
-            columns = list(rows[0].keys())
-            return {"columns": columns, "rows": rows, "error": None, "truncated": truncated, "row_limit": limit}
+            columns = list(dict.fromkeys(key for row in rows for key in row))
+            return {"columns": columns, "rows": rows, "error": None, "truncated": truncated, "row_limit": row_cap}
         except Exception as e:
              return {"columns": [], "rows": [], "error": str(e)}
 
@@ -1125,7 +1316,7 @@ def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None
 
         def _run():
             try:
-                result = conn.execute(text(query_str))
+                result = conn.execute(text(query_str), params) if params else conn.execute(text(query_str))
                 outcome["result"] = result
                 if result.returns_rows:
                     # Fetch one extra row beyond the cap so we can tell whether
@@ -1141,9 +1332,10 @@ def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None
 
         if worker.is_alive():
             aborted = True
-            canceller()
+            stopped = canceller()
             worker.join(2)
-            return {"columns": [], "rows": [], "error": f"Query timed out after {timeout:g}s and was cancelled", "truncated": False}
+            outcome_text = "could not be stopped on the server" if stopped is False else "was cancelled"
+            return {"columns": [], "rows": [], "error": f"Query timed out after {timeout:g}s and {outcome_text}", "truncated": False}
 
         if "error" in outcome:
             raise outcome["error"]
@@ -1163,7 +1355,9 @@ def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None
                 conn.commit()
             return {"columns": list(columns), "rows": rows, "error": None, "truncated": truncated, "row_limit": limit}
         else:
-            conn.commit()
+            # SQL Server has no read-only session: never committing is the backstop
+            if not read_only_block(config):
+                conn.commit()
             return {"columns": [], "rows": [], "error": "Query executed successfully (no rows returned)"}
     except Exception as e:
         if query_id and is_query_cancelled(query_id):
@@ -1260,7 +1454,7 @@ def import_data(config: ConnectionConfig, table_name: str, file_contents: bytes,
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            r = redis.Redis(host=host, port=port, password=config.password or None, db=0)
+            r = redis.Redis(host=host, port=port, password=config.password or None, db=0, **redis_tls(config))
             if mode == 'truncate':
                 r.flushdb()
             
@@ -1287,7 +1481,7 @@ def import_data(config: ConnectionConfig, table_name: str, file_contents: bytes,
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            client = MongoClient(mongo_url(config, host, port))
+            client = MongoClient(mongo_url(config, host, port), **mongo_tls(config))
             db = client[config.database]
             if mode == 'truncate':
                 db[table_name].delete_many({})
@@ -1314,7 +1508,7 @@ def import_data(config: ConnectionConfig, table_name: str, file_contents: bytes,
         row_gen = iter(rows)
         total_imported = 0
         
-        table_name = validate_identifier(table_name, "table name")
+        table_name = quote_table(engine, validate_identifier(table_name, "table name"))
 
         with engine.begin() as conn:
             if mode == 'truncate':
@@ -1335,7 +1529,8 @@ def import_data(config: ConnectionConfig, table_name: str, file_contents: bytes,
                 for col in columns:
                     validate_identifier(col, "column name")
                 placeholders = ", ".join([f":{col}" for col in columns])
-                stmt = text(f"INSERT INTO {table_name} ({', '.join(columns)}) VALUES ({placeholders})")
+                column_list = ', '.join(quote_name(engine, col) for col in columns)
+                stmt = text(f"INSERT INTO {table_name} ({column_list}) VALUES ({placeholders})")
                 conn.execute(stmt, batch)
                 total_imported += len(batch)
                 
@@ -1367,12 +1562,58 @@ def _sql_literal(value, db_type: str) -> str:
         result = result.replace("\\", "\\\\")
     return f"'{result}'"
 
+def _dbf_field(values: list) -> tuple[str, Any]:
+    """Picks a DBF field type for a column; returns (spec, converter)."""
+    present = [v for v in values if v is not None]
+    if present and all(isinstance(v, bool) for v in present):
+        return "L", bool
+    if present and all(isinstance(v, int) for v in present) and max(len(str(v)) for v in present) <= 19:
+        return "N(19,0)", int
+    if present and all(isinstance(v, (int, float, Decimal)) for v in present):
+        if all(abs(v) < 10 ** 12 for v in present):
+            return "N(20,6)", float
+    if present and all(type(v) is date for v in present):
+        return "D", lambda v: v
+    width = max((len(str(v)) for v in present), default=1)
+    if width > 254:
+        raise ValueError("DBF can't hold text longer than 254 characters. Export to CSV or Excel instead.")
+    return f"C({max(width, 1)})", str
+
+
+def build_dbf(columns: list, records: list) -> bytes:
+    names = []
+    for column in columns:
+        # DBF field names are at most 10 characters and must be unique
+        base = re.sub(r"[^A-Za-z0-9_]", "_", column)[:10] or "col"
+        if not base[0].isalpha():
+            base = f"f{base}"[:10]
+        name, n = base, 1
+        while name.upper() in (x.upper() for x in names):
+            name, n = f"{base[:10 - len(str(n))]}{n}", n + 1
+        names.append(name)
+
+    fields = [_dbf_field([row[i] for row in records]) for i in range(len(columns))]
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "export.dbf")
+        table = dbf.Table(path, "; ".join(f"{n} {spec}" for n, (spec, _) in zip(names, fields)), codepage="cp1252")
+        table.open(mode=dbf.READ_WRITE)
+        try:
+            for row in records:
+                table.append(tuple(None if v is None else convert(v) for v, (_, convert) in zip(row, fields)))
+        except UnicodeEncodeError:
+            raise ValueError("DBF export only supports Latin (cp1252) text. Export to CSV or Excel instead.")
+        finally:
+            table.close()
+        with open(path, "rb") as f:
+            return f.read()
+
+
 def stream_export_data(config: ConnectionConfig, table_name: str, file_format: str, mask_pii: bool = False, where_clause: str = None):
     # Rejected before streaming starts, so the caller gets an error instead of a broken file
     if config.type in ('redis', 'mongodb'):
         supported = ('csv', 'json')
     else:
-        supported = ('csv', 'txt', 'json', 'xml', 'excel', 'xlsx', 'sql')
+        supported = ('csv', 'txt', 'json', 'xml', 'excel', 'xlsx', 'sql', 'dbf')
     if file_format not in supported:
         raise ValueError(f"Export to '{file_format}' is not supported for {config.type}. Supported formats: {', '.join(supported)}.")
 
@@ -1385,7 +1626,7 @@ def stream_export_data(config: ConnectionConfig, table_name: str, file_format: s
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
             
-            r = redis.Redis(host=host, port=port, password=config.password or None, db=0, decode_responses=True)
+            r = redis.Redis(host=host, port=port, password=config.password or None, db=0, decode_responses=True, **redis_tls(config))
             keys = r.scan_iter("*")
             if file_format == 'csv':
                 yield "key,value\n"
@@ -1418,7 +1659,7 @@ def stream_export_data(config: ConnectionConfig, table_name: str, file_format: s
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            client = MongoClient(mongo_url(config, host, port))
+            client = MongoClient(mongo_url(config, host, port), **mongo_tls(config))
             db = client[config.database]
             
             # Simple query for mongo
@@ -1473,11 +1714,28 @@ def stream_export_data(config: ConnectionConfig, table_name: str, file_format: s
     # after the StreamingResponse has already started sending bytes.
     table_name = validate_identifier(table_name, "table name")
     engine = get_engine(config)
+    quoted_table = quote_table(engine, table_name)
+
+    if file_format == 'dbf':
+        # Built up front so an unsupported value is reported as an error
+        # instead of cutting a download short.
+        query = f"SELECT * FROM {quoted_table}"
+        if where_clause:
+            query += f" WHERE {where_clause}"
+        with engine.connect() as conn:
+            result = conn.execute(text(query))
+            columns = list(result.keys())
+            records = [list(row) for row in result]
+        if mask_pii:
+            mask_map = masking.get_masking_map(columns)
+            records = [[masking.mask_value(v, c) if mask_map.get(c) else v for c, v in zip(columns, row)]
+                       for row in records]
+        return iter([build_dbf(columns, records)])
 
     def generate():
         with engine.connect() as conn:
             # For massive tables, we should use stream_results=True if supported by dialect
-            query = f"SELECT * FROM {table_name}"
+            query = f"SELECT * FROM {quoted_table}"
             if where_clause:
                 # NOTE: where_clause is an arbitrary caller-supplied SQL
                 # predicate fragment by design (row filtering for export),
@@ -1557,7 +1815,8 @@ def stream_export_data(config: ConnectionConfig, table_name: str, file_format: s
             elif file_format == 'sql':
                 for col in columns:
                     validate_identifier(col, "column name")
-                prefix = f"INSERT INTO {table_name} ({', '.join(columns)}) VALUES"
+                column_list = ', '.join(quote_name(engine, col) for col in columns)
+                prefix = f"INSERT INTO {quoted_table} ({column_list}) VALUES"
                 yield f"-- Data export of {table_name}\n"
                 for row in result:
                     values = []
@@ -1609,7 +1868,7 @@ def alter_table(config: ConnectionConfig, request: AlterTableRequest):
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            r = redis.Redis(host=host, port=port, password=config.password or None, db=0)
+            r = redis.Redis(host=host, port=port, password=config.password or None, db=0, **redis_tls(config))
             if request.action == 'rename_table': # We map 'rename_table' to rename key for Redis
                 r.rename(request.table_name, request.new_table_name)
                 return {"success": True, "message": f"Renamed key {request.table_name} to {request.new_table_name}"}
@@ -1626,7 +1885,7 @@ def alter_table(config: ConnectionConfig, request: AlterTableRequest):
                 host = "127.0.0.1"
                 port = tunnel.local_bind_port
 
-            client = MongoClient(mongo_url(config, host, port))
+            client = MongoClient(mongo_url(config, host, port), **mongo_tls(config))
             db = client[config.database]
             if request.action == 'rename_table':
                 db[request.table_name].rename(request.new_table_name)
@@ -1642,7 +1901,7 @@ def alter_table(config: ConnectionConfig, request: AlterTableRequest):
     
     try:
         with engine.begin() as conn:
-            table = validate_identifier(request.table_name, "table name")
+            table = quote_table(engine, validate_identifier(request.table_name, "table name"))
             action = request.action
 
             # Basic sanitization (very rudimentary, relies on internal use)
@@ -1653,7 +1912,7 @@ def alter_table(config: ConnectionConfig, request: AlterTableRequest):
                 if not col_def:
                     raise Exception("Missing column definition for add_column")
 
-                col_name = validate_identifier(col_def.name, "column name")
+                col_name = quote_new_name(engine, validate_identifier(col_def.name, "column name"))
                 type_str = validate_column_type(col_def.type)
                 nullable_str = "NULL" if col_def.nullable else "NOT NULL"
                 default_str = f"DEFAULT {validate_column_default(col_def.default)}" if col_def.default else ""
@@ -1665,7 +1924,7 @@ def alter_table(config: ConnectionConfig, request: AlterTableRequest):
                 if not request.column_name:
                     raise Exception("Missing column name for drop_column")
 
-                col_name = validate_identifier(request.column_name, "column name")
+                col_name = quote_name(engine, validate_identifier(request.column_name, "column name"))
                 # SQLite does not support DROP COLUMN in older versions, but modern ones (3.35+) do.
                 # Assuming modern SQLite or standard SQL DBs.
                 sql = f"ALTER TABLE {table} DROP COLUMN {col_name}"
@@ -1675,8 +1934,8 @@ def alter_table(config: ConnectionConfig, request: AlterTableRequest):
                 if not request.column_name or not request.new_column_name:
                     raise Exception("Missing column names for rename_column")
 
-                col_name = validate_identifier(request.column_name, "column name")
-                new_col_name = validate_identifier(request.new_column_name, "new column name")
+                col_name = quote_name(engine, validate_identifier(request.column_name, "column name"))
+                new_col_name = quote_new_name(engine, validate_identifier(request.new_column_name, "new column name"))
                 sql = f"ALTER TABLE {table} RENAME COLUMN {col_name} TO {new_col_name}"
                 conn.execute(text(sql))
                 
@@ -1687,7 +1946,7 @@ def alter_table(config: ConnectionConfig, request: AlterTableRequest):
                 if not col_def or not request.column_name:
                     raise Exception("Missing data for alter_column")
 
-                col_name = validate_identifier(request.column_name, "column name")
+                col_name = quote_name(engine, validate_identifier(request.column_name, "column name"))
                 type_str = validate_column_type(col_def.type)
                 nullable_str = "NULL" if col_def.nullable else "NOT NULL"
 

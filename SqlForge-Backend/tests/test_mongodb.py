@@ -98,4 +98,4 @@ def test_execute_query_mongo_filter(mock_client, mongo_config):
     assert result["rows"][0]["name"] == "Alice"
     # Verify that the filter was actually passed to the find call
     mock_db["users"].find.assert_called_once_with({'role': 'Admin'})
-    mock_find_result.limit.assert_called_with(50)
+    mock_find_result.limit.assert_called_with(51)  # one extra row detects truncation

@@ -8,14 +8,19 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 import { cn } from '@/lib/utils';
+import { errorMessage } from '@/lib/errors';
 import { getInferredTable } from '@/lib/inferTable';
+import { findParameters, type QueryParameter } from '@/lib/queryParams';
+import { isSqlDb, type DbType } from '@/lib/sqlDialect';
+import { QueryParameterDialog } from './QueryParameterDialog';
+import { Star } from 'lucide-react';
 import { queryError } from '@/lib/queryResult';
 import { IndexAdvisor } from './IndexAdvisor';
 import { VisualExplain } from './VisualExplain';
 import { BenchmarkDialog } from './BenchmarkDialog';
 import { AiActionsMenu, type AiTask } from './AiActionsMenu';
 import { Play, Sparkles, Key, X, Download, Terminal, ChevronDown, FileJson, FileCode, FileSpreadsheet, Zap, Activity, BarChart2, History, Clock, Languages } from 'lucide-react';
-import Editor, { useMonaco } from '@monaco-editor/react';
+import Editor, { useMonaco, type OnMount } from '@monaco-editor/react';
 
 const TRANSLATE_TARGETS: { type: string, label: string }[] = [
   { type: 'postgresql', label: 'PostgreSQL' },
@@ -29,6 +34,7 @@ interface Props {
   connectionId: string;
   dbType?: string;
   initialSql?: string;
+  initialParameters?: QueryParameter[];
   onSqlChange?: (sql: string) => void;
 }
 
@@ -43,11 +49,18 @@ export interface QueryTabHandle {
   saveQuery: () => void;
 }
 
-export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbType, initialSql = '', onSqlChange }, ref) => {
+export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbType, initialSql = '', initialParameters, onSqlChange }, ref) => {
   const [sql, setSql] = useState(initialSql);
   const resultsTableRef = useRef<ResultsTableHandle>(null);
   const [result, setResult] = useState<{columns: string[], rows: Record<string, unknown>[], error: string | null, truncated?: boolean, row_limit?: number} | null>(null);
   const [executedSql, setExecutedSql] = useState(''); // SQL that produced `result`
+  const [executedParams, setExecutedParams] = useState<Record<string, string> | undefined>();
+  const [paramValues, setParamValues] = useState<Record<string, string>>(
+    () => Object.fromEntries((initialParameters ?? []).map(p => [p.name, p.default ?? '']))
+  );
+  const [pendingRun, setPendingRun] = useState<string | null>(null); // SQL waiting for parameter values
+  const [savingFavorite, setSavingFavorite] = useState(false);
+  const [baseline, setBaseline] = useState<{plan: unknown, dialect: string} | null>(null);
   const [loading, setLoading] = useState(false);
   const activeQueryIdRef = useRef<string | null>(null);
   const completionRef = useRef<{ dispose: () => void } | null>(null);
@@ -72,11 +85,11 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
   const [showAdvisor, setShowAdvisor] = useState(false);
   const [showBenchmark, setShowBenchmark] = useState(false);
   const [viewMode, setViewMode] = useState<'grid' | 'explain'>('grid');
-  const [planData, setPlanData] = useState<any>(null);
+  const [planData, setPlanData] = useState<unknown>(null);
   const [planDialect, setPlanDialect] = useState<string>('');
 
   // Editor Ref
-  const editorRef = useRef<any>(null);
+  const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
   const monaco = useMonaco();
 
   useEffect(() => {
@@ -124,7 +137,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
       const tables = await api.getTables(connectionId);
       if (!mountedRef.current) return;
       // Basic suggestion generation
-      const suggestions = tables.map((t: any) => ({
+      const suggestions = tables.map(t => ({
         label: t.name,
         kind: monaco.languages.CompletionItemKind.Class,
         insertText: t.name,
@@ -134,7 +147,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
       // Replace this tab's provider instead of stacking a new one
       completionRef.current?.dispose();
       completionRef.current = monaco.languages.registerCompletionItemProvider('sql', {
-        provideCompletionItems: (model: any, position: any) => {
+        provideCompletionItems: (model, position) => {
           const word = model.getWordUntilPosition(position);
           const range = {
             startLineNumber: position.lineNumber,
@@ -144,7 +157,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
           };
           
           return {
-            suggestions: suggestions.map((s: any) => ({ ...s, range }))
+            suggestions: suggestions.map(s => ({ ...s, range }))
           };
         }
       });
@@ -164,15 +177,36 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
     };
   }, [monaco, fetchSchemaForAutocomplete]);
 
+  const parametersOf = (querySql: string) => isSqlDb(dbType as DbType) ? findParameters(querySql) : [];
+
+  /** Runs the query, first asking for values when it has `:name` placeholders. */
   const runQuery = async (querySql: string = sql) => {
+    if (parametersOf(querySql).length) setPendingRun(querySql);
+    else await execute(querySql);
+  };
+
+  const saveFavorite = async (values: Record<string, string>, name: string) => {
+    setSavingFavorite(false);
+    try {
+      const parameters = Object.entries(values).map(([n, v]) => ({ name: n, default: v }));
+      await api.addFavorite('query', name, connectionId, sql, parameters);
+      window.dispatchEvent(new Event('sqlforge:favorites-changed'));
+      toast.success(`Saved "${name}" to favorites`);
+    } catch (e: unknown) {
+      toast.error("Could not save the query: " + errorMessage(e));
+    }
+  };
+
+  const execute = async (querySql: string, params?: Record<string, string>) => {
     const queryId = crypto.randomUUID();
     activeQueryIdRef.current = queryId;
     setCancelling(false);
     setLoading(true);
     setViewMode('grid');
     try {
-      const res = await api.runQuery(connectionId, querySql, undefined, queryId);
+      const res = await api.runQuery(connectionId, querySql, undefined, queryId, undefined, params);
       setExecutedSql(querySql);
+      setExecutedParams(params);
       setResult(res);
       if (!queryError(res)) {
           saveToHistory(querySql);
@@ -213,15 +247,15 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
           setPlanData(res.plan);
           setPlanDialect(res.dialect);
       }
-    } catch (e: any) {
-        toast.error("Explain failed: " + e.message);
+    } catch (e) {
+        toast.error("Explain failed: " + errorMessage(e));
     } finally {
       setLoading(false);
     }
   };
 
   const formatSql = () => {
-    editorRef.current?.getAction('editor.action.formatDocument').run();
+    editorRef.current?.getAction('editor.action.formatDocument')?.run();
   };
 
   const toggleAi = (open?: boolean) => {
@@ -269,7 +303,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
     saveQuery
   }));
 
-  const handleEditorDidMount = (editor: any) => {
+  const handleEditorDidMount = (editor: Parameters<OnMount>[0]) => {
     editorRef.current = editor;
   };
 
@@ -596,6 +630,17 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
 
              <div className="h-4 w-px bg-border mx-1" />
 
+             <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setSavingFavorite(true)}
+                disabled={!sql.trim()}
+                className="h-8 text-xs gap-1.5"
+                title="Save query to favorites"
+             >
+                <Star size={13} />
+                Save
+             </Button>
              <Button 
                 size="sm"
                 variant="ghost"
@@ -706,13 +751,66 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
                 data={result} 
                 connectionId={connectionId} 
                 tableName={inferredTable}
-                onRefresh={() => runQuery(executedSql)}
+                onRefresh={() => execute(executedSql, executedParams)}
              />
          ) : (
-             <VisualExplain plan={planData} dialect={planDialect} />
+             <div className="flex-1 flex flex-col min-h-0">
+               {planData != null && (
+                 <div className="flex items-center gap-2 px-3 py-1 border-b text-[11px]">
+                   <Button size="sm" variant="outline" className="h-6 text-[11px]" onClick={() => setBaseline({ plan: planData, dialect: planDialect })}>
+                     Set as baseline
+                   </Button>
+                   {baseline && (
+                     <>
+                       <Button size="sm" variant="ghost" className="h-6 text-[11px]" onClick={() => setBaseline(null)}>Clear baseline</Button>
+                       <span className="text-muted-foreground">Left: baseline · Right: latest. Change an index or the query, then Explain again.</span>
+                     </>
+                   )}
+                 </div>
+               )}
+               <div className="flex-1 flex min-h-0 divide-x">
+                 {baseline && (
+                   <div className="flex-1 flex flex-col min-w-0" aria-label="Baseline plan">
+                     <VisualExplain plan={baseline.plan} dialect={baseline.dialect} />
+                   </div>
+                 )}
+                 <div className="flex-1 flex flex-col min-w-0" aria-label="Latest plan">
+                   <VisualExplain plan={planData} dialect={planDialect} />
+                 </div>
+               </div>
+             </div>
          )}
       </div>
       
+      {pendingRun !== null && (
+        <QueryParameterDialog
+          title="Query parameters"
+          description="Values are sent separately from the SQL and bound by the server."
+          names={parametersOf(pendingRun)}
+          initial={paramValues}
+          confirmLabel="Run"
+          onCancel={() => setPendingRun(null)}
+          onConfirm={(values) => {
+            setParamValues(values);
+            setPendingRun(null);
+            execute(pendingRun, values);
+          }}
+        />
+      )}
+
+      {savingFavorite && (
+        <QueryParameterDialog
+          title="Save query"
+          description="The query is saved for this connection, with default values for its parameters."
+          names={parametersOf(sql)}
+          initial={paramValues}
+          confirmLabel="Save"
+          askName
+          onCancel={() => setSavingFavorite(false)}
+          onConfirm={saveFavorite}
+        />
+      )}
+
       <IndexAdvisor 
         open={showAdvisor} 
         onOpenChange={setShowAdvisor} 

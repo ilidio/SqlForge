@@ -28,6 +28,12 @@ import { api, type ConnectionConfig } from './api';
 import { useTheme } from './lib/ThemeContext';
 import { Toaster, toast } from 'sonner';
 import { X, Database, Plus } from 'lucide-react';
+import { MultiQueryDialog } from './components/MultiQueryDialog';
+import { buildCountQuery, buildTableQuery, clampPageSize, isSqlDb, type TableQuery } from './lib/sqlDialect';
+import { errorMessage } from './lib/errors';
+import { queryError } from './lib/queryResult';
+import type { QueryParameter } from './lib/queryParams';
+import { useTaskFailureAlerts } from './lib/useTaskFailureAlerts';
 import { cn } from '@/lib/utils';
 
 interface Tab {
@@ -36,6 +42,7 @@ interface Tab {
   type: 'query' | 'table' | 'browser' | 'diagram' | 'schema' | 'builder' | 'locks';
   connectionId: string;
   content?: string; // For query: sql; For table: tableName; For schema: tableName
+  parameters?: QueryParameter[];
   data?: {columns: string[], rows: Record<string, unknown>[], error: string | null};
   sortColumn?: string | null;
   sortDirection?: 'ASC' | 'DESC' | null;
@@ -75,7 +82,18 @@ function App() {
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [helpTab, setHelpTab] = useState('shortcuts');
   const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
-  const [healthStatuses, setHealthStatuses] = useState<Record<string, 'online' | 'offline'>>({});
+  const [polledStatuses, setHealthStatuses] = useState<Record<string, 'online' | 'offline'>>({});
+  // A manual disconnect must survive the next health poll until the user reconnects.
+  const [disconnected, setDisconnected] = useState<Set<string>>(new Set());
+  const healthStatuses = React.useMemo(() => {
+    const statuses = { ...polledStatuses };
+    disconnected.forEach(id => { statuses[id] = 'offline'; });
+    return statuses;
+  }, [polledStatuses, disconnected]);
+  // Latest table request per tab: older responses are dropped.
+  const tableRequests = React.useRef<Record<string, number>>({});
+  const [isMultiQueryOpen, setIsMultiQueryOpen] = useState(false);
+  useTaskFailureAlerts();
   const [editingConnection, setEditingConnection] = useState<ConnectionConfig | null>(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const [isConfirmDeleteOpen, setIsConfirmDeleteOpen] = useState(false);
@@ -239,13 +257,14 @@ function App() {
     setActiveTabId(newTab.id);
   };
 
-  const handleOpenQuery = (connId: string, sql: string = 'SELECT * FROM ') => {
+  const handleOpenQuery = (connId: string, sql: string = 'SELECT * FROM ', parameters?: QueryParameter[]) => {
     const newTab: Tab = {
       id: Math.random().toString(36).substring(7),
       title: 'Query',
       type: 'query',
       connectionId: connId,
-      content: sql
+      content: sql,
+      parameters
     };
     setTabs([...tabs, newTab]);
     setActiveTabId(newTab.id);
@@ -310,21 +329,37 @@ function App() {
     setActiveTabId(newTab.id);
   };
 
-  const handleSelectTable = async (connId: string, tableName: string) => {
-    const conn = connections.find(c => c.id === connId);
-    let query = "";
-    
-    if (conn?.type === 'redis') {
-        query = tableName; // e.g. "DB0"
-    } else if (conn?.type === 'mongodb') {
-        query = tableName;
-    } else {
-        const maxRows = localStorage.getItem('max_rows') || '100';
-        query = `SELECT * FROM ${tableName} LIMIT ${maxRows}`;
+  const dbTypeOf = (connId: string) => connections.find(c => c.id === connId)?.type;
+
+  /** Runs the query for a table tab's current page/sort; only the newest response is applied. */
+  const loadTable = async (tabId: string, connId: string, table: string, view: TableQuery) => {
+    const request = (tableRequests.current[tabId] ?? 0) + 1;
+    tableRequests.current[tabId] = request;
+    const dbType = dbTypeOf(connId);
+    const apply = (patch: Partial<Tab>) => {
+      if (tableRequests.current[tabId] !== request) return;
+      setTabs(prev => prev.map(t => t.id === tabId ? { ...t, ...patch } : t));
+    };
+    try {
+      const data = await api.runQuery(connId, isSqlDb(dbType) ? buildTableQuery(table, dbType, view) : table);
+      apply({ data });
+      if (isSqlDb(dbType) && !queryError(data)) {
+        const count = await api.runQuery(connId, buildCountQuery(table, dbType));
+        const total = Number(Object.values(count.rows?.[0] ?? {})[0]);
+        if (Number.isFinite(total)) apply({ totalRows: total });
+      }
+    } catch (e) {
+      apply({ data: { columns: [], rows: [], error: errorMessage(e) } });
     }
-    
+  };
+
+  const viewOf = (tab: Tab): TableQuery => {
+    const limit = clampPageSize(tab.pageSize);
+    return { limit, offset: ((tab.page || 1) - 1) * limit, sortColumn: tab.sortColumn, sortDirection: tab.sortDirection };
+  };
+
+  const handleSelectTable = async (connId: string, tableName: string) => {
     const tabId = Math.random().toString(36).substring(7);
-    const initialPageSize = 10;
     const newTab: Tab = {
       id: tabId,
       title: tableName,
@@ -332,86 +367,32 @@ function App() {
       connectionId: connId,
       content: tableName,
       data: { columns: [], rows: [], error: null },
-      pageSize: initialPageSize,
+      pageSize: clampPageSize(undefined),
       page: 1,
       totalRows: 0
     };
-    
+
     setTabs(prev => [...prev, newTab]);
     setActiveTabId(tabId);
-
-    try {
-        const res = await api.runQuery(connId, query.replace(`LIMIT ${localStorage.getItem('max_rows') || '100'}`, `LIMIT ${initialPageSize}`));
-        setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: res } : t));
-        
-        // Fetch total count for SQL DBs
-        if (conn?.type !== 'redis' && conn?.type !== 'mongodb') {
-            const countRes = await api.runQuery(connId, `SELECT COUNT(*) as total FROM ${tableName}`);
-            if (countRes.rows && countRes.rows.length > 0) {
-                const total = Number(countRes.rows[0].total);
-                setTabs(prev => prev.map(t => t.id === tabId ? { ...t, totalRows: total } : t));
-            }
-        }
-    } catch (e: any) {
-        setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: { columns: [], rows: [], error: e.message } } : t));
-    }
+    await loadTable(tabId, connId, tableName, viewOf(newTab));
   };
 
-  const handleSort = async (tabId: string, column: string, direction: 'ASC' | 'DESC' | null) => {
+  const updateTableView = async (tabId: string, patch: Partial<Tab>) => {
     const tab = tabs.find(t => t.id === tabId);
-    if (!tab || tab.type !== 'table') return;
-
-    setTabs(prev => prev.map(t => t.id === tabId ? { ...t, sortColumn: column, sortDirection: direction } : t));
-
-    const conn = connections.find(c => c.id === tab.connectionId);
-    let query = "";
-    
-    if (conn?.type === 'redis' || conn?.type === 'mongodb') {
-        // We don't support custom sort query for these via ResultsTable yet
-        return;
-    } else {
-        const pageSize = tab.pageSize || 10;
-        const orderClause = direction ? ` ORDER BY ${column} ${direction}` : "";
-        query = `SELECT * FROM ${tab.content}${orderClause} LIMIT ${pageSize}`;
-    }
-
-    try {
-        const res = await api.runQuery(tab.connectionId, query);
-        setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: res } : t));
-    } catch (e: any) {
-        toast.error(`Sorting failed: ${e.message}`);
-    }
+    if (!tab || tab.type !== 'table' || !isSqlDb(dbTypeOf(tab.connectionId))) return;
+    const next = { ...tab, ...patch };
+    setTabs(prev => prev.map(t => t.id === tabId ? { ...t, ...patch } : t));
+    await loadTable(tabId, next.connectionId, next.content!, viewOf(next));
   };
+
+  const handleSort = (tabId: string, column: string, direction: 'ASC' | 'DESC' | null) =>
+    updateTableView(tabId, { sortColumn: column, sortDirection: direction, page: 1 });
 
   const handlePageSizeChange = (tabId: string, size: number) => {
     setTabs(prev => prev.map(t => t.id === tabId ? { ...t, pageSize: size, page: 1 } : t));
   };
 
-  const handlePageChange = async (tabId: string, page: number) => {
-    const tab = tabs.find(t => t.id === tabId);
-    if (!tab || tab.type !== 'table') return;
-
-    setTabs(prev => prev.map(t => t.id === tabId ? { ...t, page } : t));
-
-    const conn = connections.find(c => c.id === tab.connectionId);
-    let query = "";
-    
-    if (conn?.type === 'redis' || conn?.type === 'mongodb') {
-        return;
-    } else {
-        const pageSize = tab.pageSize || 10;
-        const offset = (page - 1) * pageSize;
-        const orderClause = tab.sortDirection ? ` ORDER BY ${tab.sortColumn} ${tab.sortDirection}` : "";
-        query = `SELECT * FROM ${tab.content}${orderClause} LIMIT ${pageSize} OFFSET ${offset}`;
-    }
-
-    try {
-        const res = await api.runQuery(tab.connectionId, query);
-        setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: res } : t));
-    } catch (e: any) {
-        toast.error(`Page navigation failed: ${e.message}`);
-    }
-  };
+  const handlePageChange = (tabId: string, page: number) => updateTableView(tabId, { page: Math.max(1, page) });
 
   const handleSqlChange = (tabId: string, sql: string) => {
     setTabs(prev => prev.map(t => t.id === tabId ? { ...t, content: sql } : t));
@@ -469,11 +450,39 @@ function App() {
           setRefreshTrigger(prev => prev + 1);
           // Close any tabs related to this table
           setTabs(tabs.filter(t => !(t.connectionId === objectToDrop.connId && t.content === objectToDrop.name)));
-      } catch (e: any) {
-          toast.error(`Error dropping ${objectToDrop.type}: ${e.response?.data?.detail || e.message}`);
+      } catch (e) {
+          toast.error(`Error dropping ${objectToDrop.type}: ${errorMessage(e)}`);
       } finally {
           setObjectToDrop(null);
       }
+  };
+
+  const disconnect = (connId: string) => {
+    setDisconnected(prev => new Set(prev).add(connId));
+    toast.info("Disconnected");
+  };
+
+  const markConnected = (connId: string) => setDisconnected(prev => {
+    const next = new Set(prev);
+    next.delete(connId);
+    return next;
+  });
+
+  const connect = async (connId: string, verb: 'Connected' | 'Reconnected' = 'Connected') => {
+    const conn = connections.find(c => c.id === connId);
+    if (!conn) return;
+    try {
+      const res = await api.testConnection(conn);
+      if (res.success) {
+        markConnected(connId);
+        toast.success(`${verb} to ${conn.name}`);
+        setRefreshTrigger(prev => prev + 1);
+      } else {
+        toast.error(`Failed to connect to ${conn.name}: ${res.message}`);
+      }
+    } catch (e) {
+      toast.error(`Error connecting: ${errorMessage(e)}`);
+    }
   };
 
   const handleAction = async (action: string) => {
@@ -541,44 +550,10 @@ function App() {
           setRefreshTrigger(prev => prev + 1);
       }
 
-      if (action === 'connect' && effectiveConnectionId) {
-        const conn = connections.find(c => c.id === effectiveConnectionId);
-        if (conn) {
-            try {
-                const res = await api.testConnection(conn);
-                if (res.success) {
-                    toast.success(`Connected to ${conn.name}`);
-                    setRefreshTrigger(prev => prev + 1);
-                } else {
-                    toast.error(`Failed to connect to ${conn.name}: ${res.message}`);
-                }
-            } catch (e: any) {
-                toast.error(`Error connecting: ${e.message}`);
-            }
-        }
-      }
+      if (action === 'connect' && effectiveConnectionId) await connect(effectiveConnectionId);
+      if (action === 'reconnect' && effectiveConnectionId) await connect(effectiveConnectionId, 'Reconnected');
 
-      if (action === 'reconnect' && effectiveConnectionId) {
-        const conn = connections.find(c => c.id === effectiveConnectionId);
-        if (conn) {
-            try {
-                const res = await api.testConnection(conn);
-                if (res.success) {
-                    toast.success(`Reconnected to ${conn.name}`);
-                    setRefreshTrigger(prev => prev + 1);
-                } else {
-                    toast.error(`Failed to reconnect to ${conn.name}: ${res.message}`);
-                }
-            } catch (e: any) {
-                toast.error(`Error reconnecting: ${e.message}`);
-            }
-        }
-      }
-
-      if (action === 'disconnect' && effectiveConnectionId) {
-        setHealthStatuses(prev => ({ ...prev, [effectiveConnectionId]: 'offline' }));
-        toast.info("Disconnected");
-      }
+      if (action === 'disconnect' && effectiveConnectionId) disconnect(effectiveConnectionId);
 
       if (action === 'toggle_sidebar') setIsSidebarVisible(prev => !prev);
       if (action === 'toggle_focus') {
@@ -623,6 +598,7 @@ function App() {
       if (action === 'data_sync') { setSyncMode('data'); setIsSyncOpen(true); }
       if (action === 'struct_sync') { setSyncMode('structure'); setIsSyncOpen(true); }
       if (action === 'federated_query') setIsFederatedQueryOpen(true);
+      if (action === 'multi_query') setIsMultiQueryOpen(true);
 
       if (action === 'backup') { setBackupMode('backup'); setIsBackupOpen(true); }
       if (action === 'restore') { setBackupMode('restore'); setIsBackupOpen(true); }
@@ -664,26 +640,8 @@ function App() {
             onNewConnection={() => setIsModalOpen(true)}
             onEditConnection={(conn) => { setEditingConnection(conn); setIsModalOpen(true); }}
             onDeleteConnection={(id) => { setConnectionToDelete(id); setIsConfirmDeleteOpen(true); }}
-            onConnect={async (id) => {
-                const conn = connections.find(c => c.id === id);
-                if (conn) {
-                    try {
-                        const res = await api.testConnection(conn);
-                        if (res.success) {
-                            toast.success(`Connected to ${conn.name}`);
-                            setRefreshTrigger(prev => prev + 1);
-                        } else {
-                            toast.error(`Failed to connect to ${conn.name}: ${res.message}`);
-                        }
-                    } catch (e: any) {
-                        toast.error(`Error connecting: ${e.message}`);
-                    }
-                }
-            }}
-            onDisconnect={(_id) => {
-                toast.info("Disconnected");
-                setRefreshTrigger(prev => prev + 1);
-            }}
+            onConnect={(id) => connect(id)}
+            onDisconnect={disconnect}
             onExportTable={(connId, tableName) => { setExportTarget({connId, tableName}); setIsExportOpen(true); }}
             onImportTable={(connId, tableName) => { setImportTarget({connId, tableName}); setIsImportOpen(true); }}
             onHydrateTable={(connId, tableName) => { setHydrateTarget({connId, tableName}); setIsHydrateOpen(true); }}
@@ -736,6 +694,7 @@ function App() {
                     connectionId={activeTab.connectionId}
                     dbType={connections.find(c => c.id === activeTab.connectionId)?.type}
                     initialSql={activeTab.content}
+                    initialParameters={activeTab.parameters}
                     onSqlChange={(sql) => handleSqlChange(activeTab.id, sql)}
                   />
                 )}
@@ -746,7 +705,7 @@ function App() {
                     data={activeTab.data || {columns: [], rows: [], error: null}} 
                     connectionId={activeTab.connectionId}
                     dbType={connections.find(c => c.id === activeTab.connectionId)?.type}
-                    tableName={activeTab.content}
+                    tableName={isSqlDb(dbTypeOf(activeTab.connectionId)) ? activeTab.content : undefined}
                     sortColumn={activeTab.sortColumn}
                     sortDirection={activeTab.sortDirection}
                     pageSize={activeTab.pageSize}
@@ -755,20 +714,7 @@ function App() {
                     onSort={(col, dir) => handleSort(activeTab.id, col, dir)}
                     onPageSizeChange={(size) => handlePageSizeChange(activeTab.id, size)}
                     onPageChange={(page) => handlePageChange(activeTab.id, page)}
-                    onRefresh={async () => {
-                        const conn = connections.find(c => c.id === activeTab.connectionId);
-                        let q = "";
-                        if (conn?.type === 'redis') q = activeTab.content!;
-                        else if (conn?.type === 'mongodb') q = activeTab.content!;
-                        else {
-                            const pageSize = activeTab.pageSize || 10;
-                            const offset = ((activeTab.page || 1) - 1) * pageSize;
-                            const orderClause = activeTab.sortDirection ? ` ORDER BY ${activeTab.sortColumn} ${activeTab.sortDirection}` : "";
-                            q = `SELECT * FROM ${activeTab.content}${orderClause} LIMIT ${pageSize} OFFSET ${offset}`;
-                        }
-                        const res = await api.runQuery(activeTab.connectionId, q);
-                        setTabs(prev => prev.map(t => t.id === activeTab.id ? { ...t, data: res } : t));
-                    }}
+                    onRefresh={() => loadTable(activeTab.id, activeTab.connectionId, activeTab.content!, viewOf(activeTab))}
                     onSelectKey={async (key) => {
                         const tabId = Math.random().toString(36).substring(7);
                         const newTab: Tab = {
@@ -784,8 +730,8 @@ function App() {
                         try {
                             const res = await api.runQuery(activeTab.connectionId, key);
                             setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: res } : t));
-                        } catch (e: any) {
-                            setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: { columns: [], rows: [], error: e.message } } : t));
+                        } catch (e) {
+                            setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: { columns: [], rows: [], error: errorMessage(e) } } : t));
                         }
                     }}
                   />
@@ -815,6 +761,7 @@ function App() {
                   <QueryBuilder
                     key={activeTab.id}
                     connectionId={activeTab.connectionId}
+                    dbType={dbTypeOf(activeTab.connectionId)}
                     onRunQuery={(sql) => handleOpenQuery(activeTab.connectionId, sql)}
                   />
                 )}
@@ -853,6 +800,7 @@ function App() {
       <SettingsDialog 
         open={isSettingsOpen} 
         onOpenChange={setIsSettingsOpen} 
+        onConnectionsImported={() => setRefreshTrigger(prev => prev + 1)}
       />
 
       <CommandPalette 
@@ -876,6 +824,12 @@ function App() {
       <FederatedQueryDialog
         open={isFederatedQueryOpen}
         onOpenChange={setIsFederatedQueryOpen}
+      />
+
+      <MultiQueryDialog
+        open={isMultiQueryOpen}
+        onOpenChange={setIsMultiQueryOpen}
+        connections={connections}
       />
 
       <BackupWizard 

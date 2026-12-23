@@ -13,15 +13,15 @@ interface Props {
 
 export const ObjectBrowserTab: React.FC<Props> = ({ connectionId, onOpenTable, onOpenQuery }) => {
   const [items, setItems] = useState<{name: string, type: string}[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedFor, setLoadedFor] = useState<string | null>(null);
+  const loading = loadedFor !== connectionId;
   const [search, setSearch] = useState('');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
 
   useEffect(() => {
-    setLoading(true);
     api.getTables(connectionId).then(data => {
       setItems(data);
-      setLoading(false);
+      setLoadedFor(connectionId);
     });
   }, [connectionId]);
 

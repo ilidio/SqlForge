@@ -1,4 +1,6 @@
+import { errorMessage } from '@/lib/errors';
 import { useState } from 'react';
+import type { BenchmarkResult } from '../api';
 import { api } from '../api';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -18,7 +20,7 @@ export function BenchmarkDialog({ open, onOpenChange, connectionId, sql }: Bench
     const [concurrency, setConcurrency] = useState(5);
     const [duration, setDuration] = useState(10);
     const [loading, setLoading] = useState(false);
-    const [result, setResult] = useState<any>(null);
+    const [result, setResult] = useState<BenchmarkResult | null>(null);
 
     const handleRun = async () => {
         setLoading(true);
@@ -31,8 +33,8 @@ export function BenchmarkDialog({ open, onOpenChange, connectionId, sql }: Bench
                 setResult(data);
                 toast.success("Benchmark completed!");
             }
-        } catch (e: any) {
-            toast.error("Benchmark failed: " + e.message);
+        } catch (e) {
+            toast.error("Benchmark failed: " + errorMessage(e));
         } finally {
             setLoading(false);
         }

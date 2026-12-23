@@ -37,7 +37,7 @@ vi.mock('../../api', () => ({
 vi.mock('dagre', () => ({
   default: {
     graphlib: {
-      Graph: vi.fn(function(this: any) { // Explicitly type 'this'
+      Graph: vi.fn(function(this: Record<string, unknown>) { // Explicitly type 'this'
         this.setDefaultEdgeLabel = vi.fn();
         this.setGraph = vi.fn();
         this.setNode = vi.fn();
@@ -65,7 +65,7 @@ vi.mock('reactflow', () => ({
   Handle: () => <div />,
   addEdge: vi.fn((edge, edges) => [...edges, edge]),
   // And the default export mock
-  default: ({ children }: any) => <div data-testid="react-flow">{children}</div>,
+  default: ({ children }: { children?: React.ReactNode }) => <div data-testid="react-flow">{children}</div>,
 }));
 
 beforeEach(() => {

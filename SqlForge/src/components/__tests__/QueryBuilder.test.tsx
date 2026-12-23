@@ -13,10 +13,10 @@ vi.mock('../../api', () => ({
 // Mock React Flow to avoid canvas issues in JSDOM
 vi.mock('reactflow', () => ({
   __esModule: true,
-  default: ({ children }: any) => <div data-testid="react-flow-canvas">{children}</div>,
+  default: ({ children }: { children?: React.ReactNode }) => <div data-testid="react-flow-canvas">{children}</div>,
   Background: () => <div>Background</div>,
   Controls: () => <div>Controls</div>,
-  Panel: ({ children }: any) => <div>{children}</div>,
+  Panel: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
   useNodesState: () => [[], vi.fn(), vi.fn()],
   useEdgesState: () => [[], vi.fn(), vi.fn()],
   Position: { Left: 'left', Right: 'right' },
@@ -27,15 +27,15 @@ vi.mock('reactflow', () => ({
 
 describe('QueryBuilder', () => {
   it('renders loading state initially', () => {
-    (api.getSchemaDetails as any).mockReturnValue(new Promise(() => {})); // Never resolves
+    vi.mocked(api.getSchemaDetails).mockReturnValue(new Promise<never>(() => {})); // Never resolves
     render(<QueryBuilder connectionId="test-id" onRunQuery={vi.fn()} />);
     expect(screen.getByText(/Loading Builder/i)).toBeInTheDocument();
   });
 
   it('renders tables sidebar after loading', async () => {
-    (api.getSchemaDetails as any).mockResolvedValue([
-      { name: 'users', columns: [{ name: 'id', type: 'INTEGER' }], foreign_keys: [] },
-      { name: 'orders', columns: [{ name: 'id', type: 'INTEGER' }], foreign_keys: [] },
+    vi.mocked(api.getSchemaDetails).mockResolvedValue([
+      { name: 'users', columns: [{ name: 'id', type: 'INTEGER', nullable: false, primary_key: false }], foreign_keys: [], indexes: [] },
+      { name: 'orders', columns: [{ name: 'id', type: 'INTEGER', nullable: false, primary_key: false }], foreign_keys: [], indexes: [] },
     ]);
 
     render(<QueryBuilder connectionId="test-id" onRunQuery={vi.fn()} />);
@@ -49,7 +49,7 @@ describe('QueryBuilder', () => {
   });
 
   it('renders Run Query button', async () => {
-    (api.getSchemaDetails as any).mockResolvedValue([]);
+    vi.mocked(api.getSchemaDetails).mockResolvedValue([]);
     render(<QueryBuilder connectionId="test-id" onRunQuery={vi.fn()} />);
     
     await screen.findByText('Run Query');

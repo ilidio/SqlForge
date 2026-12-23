@@ -1,4 +1,4 @@
-import { Sparkles, MessageSquare, Zap, Wand2, RefreshCw, AlertTriangle, ChevronDown } from 'lucide-react';
+import { Sparkles, MessageSquare, Zap, Wand2, RefreshCw, AlertTriangle, ChevronDown , type LucideIcon } from 'lucide-react';
 import { Button } from './ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { cn } from '@/lib/utils';
@@ -11,7 +11,7 @@ interface AiActionsMenuProps {
   disabled?: boolean;
 }
 
-const actions: { id: AiTask, label: string, icon: any, color: string, description: string }[] = [
+const actions: { id: AiTask, label: string, icon: LucideIcon, color: string, description: string }[] = [
   { id: 'explain', label: 'Explain Query', icon: MessageSquare, color: 'text-blue-500', description: 'Describe logic and intent' },
   { id: 'refactor', label: 'Refactor SQL', icon: Wand2, color: 'text-indigo-500', description: 'Clean code & SARGability' },
   { id: 'optimize', label: 'Optimize Performance', icon: Zap, color: 'text-amber-500', description: 'Faster execution strategy' },

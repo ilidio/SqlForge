@@ -1,3 +1,4 @@
+import { errorMessage } from '@/lib/errors';
 import { useState, useEffect } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -30,8 +31,8 @@ export default function DataDictionary({ open, onOpenChange, connectionId }: Dat
         try {
             const data = await api.getSchemaDetails(connectionId);
             setSchemas(data);
-        } catch (e: any) {
-            toast.error("Failed to fetch schema details: " + e.message);
+        } catch (e) {
+            toast.error("Failed to fetch schema details: " + errorMessage(e));
         } finally {
             setLoading(false);
         }

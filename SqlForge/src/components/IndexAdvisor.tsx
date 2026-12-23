@@ -1,4 +1,6 @@
+import { errorMessage } from '@/lib/errors';
 import { useState, useEffect } from 'react';
+import type { IndexAnalysis, VirtualIndexResult } from '../api';
 import { api } from '../api';
 import { queryError } from '@/lib/queryResult';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
@@ -17,13 +19,13 @@ interface IndexAdvisorProps {
 
 export function IndexAdvisor({ open, onOpenChange, connectionId, sql }: IndexAdvisorProps) {
     const [loading, setLoading] = useState(false);
-    const [result, setResult] = useState<any>(null);
+    const [result, setResult] = useState<IndexAnalysis | null>(null);
     const [applying, setApplying] = useState<string | null>(null);
     const [confirmDdl, setConfirmDdl] = useState<string | null>(null);
     
     // What-If State
     const [simulating, setSimulating] = useState<string | null>(null);
-    const [simResult, setSimResult] = useState<any>(null);
+    const [simResult, setSimResult] = useState<(VirtualIndexResult & { ddl: string }) | null>(null);
     const [showSimResult, setShowSimResult] = useState(false);
 
     const analyze = async () => {
@@ -40,8 +42,8 @@ export function IndexAdvisor({ open, onOpenChange, connectionId, sql }: IndexAdv
             } else {
                 setResult(data);
             }
-        } catch (e: any) {
-            toast.error("Analysis failed: " + e.message);
+        } catch (e) {
+            toast.error("Analysis failed: " + errorMessage(e));
         } finally {
             setLoading(false);
         }
@@ -60,12 +62,12 @@ export function IndexAdvisor({ open, onOpenChange, connectionId, sql }: IndexAdv
             const error = queryError(await api.runQuery(connectionId, ddl));
             if (error) throw new Error(error);
             toast.success("Index created successfully!");
-            setResult((prev: any) => ({
+            setResult(prev => prev && ({
                 ...prev,
-                recommendations: prev.recommendations.filter((r: any) => r.ddl !== ddl)
+                recommendations: prev.recommendations?.filter(r => r.ddl !== ddl)
             }));
-        } catch (e: any) {
-            toast.error("Failed to create index: " + e.message);
+        } catch (e) {
+            toast.error("Failed to create index: " + errorMessage(e));
         } finally {
             setApplying(null);
         }
@@ -82,8 +84,8 @@ export function IndexAdvisor({ open, onOpenChange, connectionId, sql }: IndexAdv
                 setSimResult({ ...res, ddl });
                 setShowSimResult(true);
             }
-        } catch (e: any) {
-            toast.error("Simulation failed: " + e.message);
+        } catch (e) {
+            toast.error("Simulation failed: " + errorMessage(e));
         } finally {
             setSimulating(null);
         }
@@ -165,7 +167,7 @@ export function IndexAdvisor({ open, onOpenChange, connectionId, sql }: IndexAdv
                                         </div>
                                     ) : (
                                         <div className="space-y-4">
-                                            {result.recommendations.map((rec: any, idx: number) => (
+                                            {result.recommendations.map((rec, idx) => (
                                                 <div key={idx} className="border rounded-xl p-0 bg-card shadow-sm overflow-hidden transition-all hover:shadow-md">
                                                     <div className="p-4 border-b bg-muted/30 flex justify-between items-start gap-4">
                                                         <div>

@@ -1,3 +1,4 @@
+import { errorMessage } from '@/lib/errors';
 import { useState, useEffect } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -16,7 +17,7 @@ interface ExportWizardProps {
 
 export default function ExportWizard({ open, onOpenChange, connectionId, tableName }: ExportWizardProps) {
     const [step, setStep] = useState(1);
-    const [format, setFormat] = useState<'csv' | 'json' | 'sql' | 'excel' | 'xml' | 'txt'>('csv');
+    const [format, setFormat] = useState<'csv' | 'json' | 'sql' | 'excel' | 'xml' | 'txt' | 'dbf'>('csv');
     const [masked, setMasked] = useState(false);
     const [exporting, setExporting] = useState(false);
     const [progress, setProgress] = useState(0);
@@ -37,6 +38,7 @@ export default function ExportWizard({ open, onOpenChange, connectionId, tableNa
         { id: 'json', name: 'JSON (Object Notation)', icon: FileJson, color: 'text-amber-500', desc: 'Web APIs & App Integration' },
         { id: 'xml', name: 'XML (Markup Language)', icon: FileCode, color: 'text-orange-500', desc: 'Legacy systems & Data exchange' },
         { id: 'txt', name: 'Plain Text (.txt)', icon: FileText, color: 'text-slate-500', desc: 'Simple text dump' },
+        { id: 'dbf', name: 'dBase (DBF)', icon: Database, color: 'text-blue-600', desc: 'Legacy databases & GIS' },
         { id: 'sql', name: 'SQL (INSERT statements)', icon: FileCode, color: 'text-blue-500', desc: 'Database Migrations' },
     ];
 
@@ -62,9 +64,9 @@ export default function ExportWizard({ open, onOpenChange, connectionId, tableNa
             setProgress(100);
             setStatus('Export stream started!');
             toast.success("Export started. Check your browser downloads.");
-        } catch (e: any) {
+        } catch (e) {
             setStatus('Export failed.');
-            toast.error(`Export Error: ${e.message}`);
+            toast.error(`Export Error: ${errorMessage(e)}`);
         } finally {
             setExporting(false);
         }
@@ -99,7 +101,7 @@ export default function ExportWizard({ open, onOpenChange, connectionId, tableNa
                                 {formats.map(f => (
                                     <button 
                                         key={f.id}
-                                        onClick={() => setFormat(f.id as any)}
+                                        onClick={() => setFormat(f.id as typeof format)}
                                         className={cn(
                                             "flex items-center justify-between p-4 rounded-xl border transition-all text-left",
                                             format === f.id ? "border-primary bg-primary/5 ring-1 ring-primary shadow-sm" : "hover:border-primary/50 hover:bg-muted/5"

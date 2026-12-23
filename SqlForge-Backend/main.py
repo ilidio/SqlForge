@@ -9,11 +9,12 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any
 import time
 
 # Import from local modules
-from models import ConnectionConfig, QueryRequest, QueryResult, TableInfo, AIRequest, SyncRequest, TableSchema, AlterTableRequest, CancelQueryRequest, TranslateQueryRequest, TranslateQueryResult, FederatedQueryRequest, FederatedQueryResult
+from models import ConnectionConfig, QueryRequest, QueryResult, TableInfo, AIRequest, SyncRequest, TableSchema, AlterTableRequest, CancelQueryRequest, TranslateQueryRequest, TranslateQueryResult, FederatedQueryRequest, FederatedQueryResult, MultiQueryRequest, FavoriteRequest, ConnectionImport
 import database
 import internal_db
 from google import genai
@@ -33,6 +34,10 @@ from pro import benchmark
 from pro import backup
 
 app = FastAPI(title="SqlForge API")
+
+CONNECTION_TYPES = {"sqlite", "postgresql", "mysql", "mssql", "oracle", "mongodb", "redis"}
+MAX_MULTI_CONNECTIONS = 50
+MAX_IMPORTED_CONNECTIONS = 500
 
 # The API hands out decrypted credentials and runs arbitrary SQL, so only the
 # app itself may call it from a browser context.
@@ -179,6 +184,33 @@ def delete_all_connections_endpoint():
     database.tunnel_manager.stop_all()
     return {"status": "all deleted"}
 
+@app.get("/connections/export")
+def export_connections():
+    """Connection definitions for moving to another machine, without secrets."""
+    connections = []
+    for config in internal_db.get_connections():
+        data = config.model_dump(exclude={"id", "password"})
+        if data.get("ssh"):
+            data["ssh"].pop("password", None)
+        connections.append(data)
+    return {"version": 1, "connections": connections}
+
+@app.post("/connections/import")
+def import_connections(payload: ConnectionImport):
+    if payload.version != 1:
+        raise HTTPException(status_code=400, detail=f"Unsupported export version: {payload.version}")
+    if len(payload.connections) > MAX_IMPORTED_CONNECTIONS:
+        raise HTTPException(status_code=400, detail=f"At most {MAX_IMPORTED_CONNECTIONS} connections per import")
+    unknown = sorted({c.type for c in payload.connections} - CONNECTION_TYPES)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"Unknown connection type(s): {', '.join(unknown)}")
+
+    # Everything is validated above, so this never imports half a file
+    for config in payload.connections:
+        config.id = str(uuid.uuid4())
+        internal_db.save_connection(config)
+    return {"imported": len(payload.connections)}
+
 @app.get("/connections/discover")
 def discover_local_databases():
     import socket
@@ -275,13 +307,40 @@ def run_query(query: QueryRequest):
         raise HTTPException(status_code=404, detail="Connection not found")
     
     start_time = time.time()
-    result = database.execute_query(config, query.sql, max_rows=query.max_rows, query_id=query.query_id, timeout_seconds=query.timeout_seconds)
+    result = database.execute_query(config, query.sql, max_rows=query.max_rows, query_id=query.query_id, timeout_seconds=query.timeout_seconds, params=query.params)
     duration_ms = (time.time() - start_time) * 1000
 
     status = "error" if result.get("error") else "success"
     internal_db.add_history(query.connection_id, query.sql, duration_ms, status)
 
     return result
+
+@app.post("/query/multi")
+def run_multi_query(request: MultiQueryRequest):
+    """Runs the same statement on several connections; each one reports its own outcome."""
+    ids = list(dict.fromkeys(request.connection_ids))
+    if len(ids) > MAX_MULTI_CONNECTIONS:
+        raise HTTPException(status_code=400, detail=f"At most {MAX_MULTI_CONNECTIONS} connections per run")
+
+    def run_one(conn_id: str):
+        entry = {"connection_id": conn_id, "name": conn_id, "columns": [], "rows": [], "error": None, "truncated": False}
+        try:
+            config = internal_db.get_connection(conn_id)
+            if not config:
+                return {**entry, "error": "Connection not found"}
+            entry["name"] = config.name
+            start_time = time.time()
+            result = database.execute_query(config, request.sql, max_rows=request.max_rows)
+            entry.update({k: result[k] for k in ("columns", "rows", "error", "truncated") if k in result})
+            status = "error" if entry["error"] else "success"
+            internal_db.add_history(conn_id, request.sql, (time.time() - start_time) * 1000, status)
+        except Exception as e:
+            entry["error"] = str(e)
+        return entry
+
+    # This is a sync route, so FastAPI already keeps it off the event loop
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return {"results": list(pool.map(run_one, ids))}
 
 @app.post("/query/cancel")
 def cancel_query_endpoint(request: CancelQueryRequest):
@@ -422,15 +481,14 @@ def list_favorites():
     return internal_db.get_favorites()
 
 @app.post("/favorites")
-def add_favorite(request: Dict[str, Any]):
-    # request: { type, name, connection_id, target }
-    fav_id = str(uuid.uuid4())
+def add_favorite(request: FavoriteRequest):
+    target = request.target if request.target is not None else request.sql
+    if target is None:
+        raise HTTPException(status_code=422, detail="A favorite needs a 'target' (or 'sql')")
+    fav_id = request.id or str(uuid.uuid4())
     internal_db.save_favorite(
-        fav_id,
-        request["type"],
-        request["name"],
-        request["connection_id"],
-        request["target"]
+        fav_id, request.type, request.name, request.connection_id, target,
+        [p.model_dump() for p in request.parameters or []],
     )
     return {"id": fav_id}
 
@@ -642,7 +700,11 @@ def schema_diff(request: SyncRequest):
     if not source or not target:
         raise HTTPException(status_code=404, detail="Source or target connection not found")
     
-    if request.mode in ['transfer', 'data']:
+    if request.mode == 'data':
+        plan = pro_transfer.plan_data_sync(source, target)
+        return {"sql": plan["sql"], "error": plan.get("error")}
+
+    if request.mode == 'transfer':
         return {"sql": f"-- DATA TRANSFER PLAN\n-- Source: {source.name}\n-- Target: {target.name}\n-- Action: Transfer all rows for all matching tables.\n-- Note: This will append data to existing tables."}
     
     result = pro_sync.diff_schemas(source, target)
@@ -656,7 +718,15 @@ def schema_sync(request: SyncRequest):
     if not source or not target:
         raise HTTPException(status_code=404, detail="Source or target connection not found")
     
-    if request.mode in ['transfer', 'data']:
+    if request.mode == 'data':
+        if request.dry_run:
+            plan = pro_transfer.plan_data_sync(source, target)
+            if plan.get("error"):
+                return {"status": "error", "message": plan["error"], "sql": plan["sql"]}
+            return {"status": "success", "message": "Dry run completed for data sync.", "sql": plan["sql"]}
+        return pro_transfer.sync_data(source, target)
+
+    if request.mode == 'transfer':
         if request.dry_run:
             return {"status": "success", "message": "Dry run completed for data transfer."}
         return pro_transfer.transfer_all_tables(source, target)

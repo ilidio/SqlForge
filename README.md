@@ -16,6 +16,11 @@ It is designed for backend engineers, data engineers, and DBAs who want speed, p
 
 ## 🚀 Recent Updates
 
+- **Multi-connection queries:** run one statement on several connections and compare the results.
+- **Saved queries with parameters** (`:name`), **connection export/import** without passwords, and **before/after explain plan comparison**.
+- **SSL/TLS and SSH settings** in the connection dialog; paste rows from Excel or Google Sheets into the grid.
+- **Real data sync:** inserts and updates by primary key, in foreign key order, with a preview.
+- **Hardened local API:** restricted origins and hosts, and a per-launch token for the packaged app.
 - **Federated (cross-database) queries:** Run a single SQL statement across multiple connections at once via an embedded DuckDB engine — attach two or more sources under aliases and `JOIN` them directly (Tools → Federated Query).
 - **Deterministic dialect translation:** Rewrite a query for another engine (Postgres/MySQL/SQL Server/Oracle/SQLite) via `sqlglot` — a one-click action next to the AI Actions menu, no LLM round-trip required.
 - **Connection environments & read-only guard:** Tag connections as development/staging/production. Production connections default to read-only, enforced server-side — mutating statements are rejected even if sent directly to `/query`.
@@ -152,25 +157,15 @@ SqlForge includes a pre-configured Docker-based lab environment to test its mult
 | **MongoDB** | `localhost` | `27017` | - | - | `testdb` |
 | **Redis** | `localhost` | `6379` | - | - | - |
 | **SQL Server** | `localhost` | `1433` | `sa` | `Password123!` | `TestDB` |
-| **Oracle** | `localhost` | `1521` | `admin` | `password` | `FREE` |
+| **Oracle** | `localhost` | `1521` | `admin` | `password` | `FREEPDB1` |
 
 ---
 
 ## Quick Start
 
 ### 1. Setup
-> Note: `setup.sh` is stale (it references the old `backend/`/`frontend/` paths). Use the commands below.
 ```bash
-# Backend
-cd SqlForge-Backend
-python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-cd ..
-
-# Frontend
-cd SqlForge
-npm install
-cd ..
+./setup.sh   # creates the backend venv and installs both apps' dependencies
 ```
 
 ### 2. Run Tests (Automated Environment)
@@ -210,16 +205,12 @@ SqlForge is built around these principles:
 
 ## Known Gaps / Roadmap
 
-Test debt and exploratory ideas not yet built, kept here so they aren't lost:
-
-- **Test coverage:** `QueryTab.tsx`, `ResultsTable.tsx`, `MonitorDashboard.tsx`, and `SchemaEditor.tsx` don't have dedicated test files despite being the most logic-heavy frontend components. Oracle has zero backend test fixtures; SQL Server has one.
-- **Frontend state:** `App.tsx` and `Sidebar.tsx` hold most of the app's state directly (no Redux/Zustand/Context store); worth extracting before more features land on top.
-- **Multi-target fan-out:** run the same query across several connections and diff/aggregate results (useful for sharded fleets) — no endpoint yet.
-- **Shared/parameterized query library:** favorites currently only store a raw SQL string, not parameters or a target connection.
-- **Arbitrary query-result export:** export today is per-table (`stream_export_data`); ad-hoc query results aren't covered the same way.
-- **Scheduler failure notifications:** the task scheduler records run history but doesn't actively alert (toast/email) when a scheduled task fails.
-- **Query plan before/after comparison:** `VisualExplain` and `IndexAdvisor` exist independently; there's no single view comparing a plan before and after a suggested index.
-- **Export/import connection config** (without passwords) to share team setups as text.
+- **SSL/TLS** is opt-in per connection, not forced. It has not been exercised against servers with TLS enabled. SQL Server supports `require` only.
+- **Restore:** Redis `.rdb` files and logical JSON backup folders can't be restored.
+- **Sync:** schema sync only adds; drops and changes it can't express are listed as manual steps. Data sync needs a primary key and never deletes.
+- **Monitoring:** realtime metrics are still placeholders.
+- **Test coverage:** several dialogs have no component tests, and most engine-specific paths are tested with mocks or SQLite.
+- **Frontend state:** `App.tsx` and `Sidebar.tsx` hold most of the app's state directly; worth extracting before more features land on top.
 
 ---
 

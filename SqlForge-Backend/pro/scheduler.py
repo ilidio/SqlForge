@@ -11,6 +11,7 @@ import internal_db
 import database
 from pro import backup
 from pro import sync as pro_sync
+from pro import transfer as pro_transfer
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +143,16 @@ def run_sync_task(config: Dict[str, Any]):
     if not source or not target:
         raise ValueError("Source or target connection not found")
         
+    mode = config.get("mode", "structure")
+    if mode == "data":
+        if not dry_run:
+            return pro_transfer.sync_data(source, target)
+        plan = pro_transfer.plan_data_sync(source, target)
+        return {"status": "error" if plan["error"] else "success", "message": plan["error"], "sql": plan["sql"]}
+    if mode == "transfer":
+        if dry_run:
+            return {"status": "success", "message": "Dry run: data transfer not executed"}
+        return pro_transfer.transfer_all_tables(source, target)
     return pro_sync.sync_schemas(source, target, dry_run=dry_run)
 
 def run_query_task(config: Dict[str, Any]):

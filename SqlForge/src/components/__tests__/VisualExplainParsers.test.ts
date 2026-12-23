@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parsePostgresPlan, parseMysqlPlan } from '../VisualExplain';
+import { parsePostgresPlan, parseMysqlPlan } from '../../lib/planGraph';
 
 describe('VisualExplain Parsers', () => {
   it('should parse a standard Postgres plan', () => {

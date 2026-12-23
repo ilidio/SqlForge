@@ -1,3 +1,4 @@
+import { errorMessage } from '@/lib/errors';
 import { useCallback, useEffect, useState, useRef } from 'react';
 import ReactFlow, {
   Background,
@@ -15,7 +16,7 @@ import ReactFlow, {
 } from 'reactflow';
 import 'reactflow/dist/style.css';
 import dagre from 'dagre';
-import { api, type TableSchema } from '../api';
+import { api, type TableSchema, type ColumnInfo, type Workspace } from '../api';
 import { queryError } from '@/lib/queryResult';
 import { cn } from '../lib/utils';
 import { Loader2, RefreshCw, Plus, Save, Edit2, Trash2, X, Settings2, Download, FileText, FolderOpen, ChevronRight } from 'lucide-react';
@@ -92,7 +93,7 @@ const TableNode = ({ data }: NodeProps) => {
       
       {level !== 'conceptual' && (
           <div className="p-2 space-y-1 max-h-[300px] overflow-y-auto">
-            {data.columns.map((col: any) => (
+            {(data.columns as ColumnInfo[]).map(col => (
                 <div 
                     key={col.name} 
                     className={cn(
@@ -236,12 +237,12 @@ export function ERDiagramTab({ connectionId }: ERDiagramTabProps) {
   const [isApplying, setIsApplying] = useState(false);
 
   // Workspace States
-  const [workspaces, setWorkspaces] = useState<any[]>([]);
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [workspaceName, setWorkspaceName] = useState('New Diagram');
 
   const [editingTable, setEditingTable] = useState<string | null>(null);
-  const [editingColumn, setEditingColumn] = useState<any | null>(null);
+  const [editingColumn, setEditingColumn] = useState<ColumnInfo | null>(null);
   const [newTableName, setNewTableName] = useState('');
   const [selectedPattern, setSelectedPattern] = useState<EntityType>('none');
   const [noteText, setNoteText] = useState('');
@@ -267,8 +268,8 @@ export function ERDiagramTab({ connectionId }: ERDiagramTabProps) {
           if (!activeWorkspaceId) setActiveWorkspaceId(res.id);
           toast.success("Diagram saved to workspace!");
           loadWorkspaces();
-      } catch (e: any) {
-          toast.error("Failed to save workspace: " + e.message);
+      } catch (e) {
+          toast.error("Failed to save workspace: " + errorMessage(e));
       }
   };
 
@@ -281,8 +282,8 @@ export function ERDiagramTab({ connectionId }: ERDiagramTabProps) {
           setActiveWorkspaceId(ws.id);
           setWorkspaceName(ws.name);
           toast.success(`Loaded diagram: ${ws.name}`);
-      } catch (e: any) {
-          toast.error("Failed to load workspace: " + e.message);
+      } catch (e) {
+          toast.error("Failed to load workspace: " + errorMessage(e));
       }
   };
 
@@ -293,7 +294,7 @@ export function ERDiagramTab({ connectionId }: ERDiagramTabProps) {
     setIsColumnDialogOpen(true);
   }, []);
 
-  const onEditColumn = useCallback((tableName: string, column: any) => {
+  const onEditColumn = useCallback((tableName: string, column: ColumnInfo) => {
     setEditingTable(tableName);
     setEditingColumn(column);
     setColumnForm({ ...column });
@@ -341,7 +342,7 @@ export function ERDiagramTab({ connectionId }: ERDiagramTabProps) {
                   ...node,
                   data: {
                       ...node.data,
-                      columns: node.data.columns.filter((c: any) => c.name !== colName)
+                      columns: node.data.columns.filter((c: ColumnInfo) => c.name !== colName)
                   }
               };
           }
@@ -478,8 +479,8 @@ export function ERDiagramTab({ connectionId }: ERDiagramTabProps) {
       setNodes(layoutedNodes);
       setEdges(layoutedEdges);
 
-    } catch (err: any) {
-      setError(err.message || 'Failed to load schema');
+    } catch (err) {
+      setError(errorMessage(err) || 'Failed to load schema');
     } finally {
       setLoading(false);
     }
@@ -523,8 +524,8 @@ export function ERDiagramTab({ connectionId }: ERDiagramTabProps) {
           setGeneratedSql(result.sql_text);
           setExecutionStatements(result.statements);
           setIsDdlDialogOpen(true);
-      } catch (e: any) {
-          toast.error("Failed to generate DDL: " + e.message);
+      } catch (e) {
+          toast.error("Failed to generate DDL: " + errorMessage(e));
       }
   };
 
@@ -573,8 +574,8 @@ export function ERDiagramTab({ connectionId }: ERDiagramTabProps) {
           setIsDdlDialogOpen(false);
           setIsEditMode(false);
           fetchAndLayout();
-      } catch (e: any) {
-          toast.error("Failed to apply changes: " + e.message);
+      } catch (e) {
+          toast.error("Failed to apply changes: " + errorMessage(e));
       } finally {
           setIsApplying(false);
       }

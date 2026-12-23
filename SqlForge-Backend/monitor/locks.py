@@ -1,6 +1,8 @@
 from sqlalchemy import text
 from database import get_engine, read_only_block, READ_ONLY_ERROR
 from models import ConnectionConfig
+import re
+from monitor import native
 
 def get_lock_tree(config: ConnectionConfig) -> dict:
     """
@@ -126,6 +128,15 @@ def get_lock_tree(config: ConnectionConfig) -> dict:
 def kill_session(config: ConnectionConfig, pid: str) -> dict:
     if read_only_block(config):
         return {"success": False, "error": READ_ONLY_ERROR}
+    if config.type in ('mongodb', 'redis'):
+        try:
+            if config.type == 'mongodb':
+                native.mongo_kill(config, pid)
+            elif not native.redis_kill(config, pid):
+                return {"success": False, "error": f"Client {pid} was not found."}
+            return {"success": True, "message": f"Session {pid} terminated."}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
     engine = get_engine(config)
     try:
         with engine.connect() as conn:
@@ -141,6 +152,17 @@ def kill_session(config: ConnectionConfig, pid: str) -> dict:
                 stmt = text(f"KILL {int(pid)}")
                 conn.execute(stmt)
                 return {"success": True, "message": f"Thread {pid} killed."}
+
+            elif config.type in ('mssql', 'oracle'):
+                # KILL is not allowed inside a transaction
+                conn = conn.execution_options(isolation_level="AUTOCOMMIT")
+                if config.type == 'mssql':
+                    conn.execute(text(f"KILL {int(pid)}"))
+                else:
+                    if not re.fullmatch(r"\d+,\d+", str(pid)):
+                        return {"success": False, "error": "Oracle sessions are identified as 'sid,serial#'."}
+                    conn.execute(text(f"ALTER SYSTEM KILL SESSION '{pid}' IMMEDIATE"))
+                return {"success": True, "message": f"Session {pid} terminated."}
             
             else:
                 return {"success": False, "error": f"Kill not supported for {config.type}"}

@@ -1,7 +1,8 @@
 #!/bin/bash
-echo "Building frontend..."
-cd frontend
-npm run build
-cd ..
+set -e
+cd "$(dirname "$0")/.."
 
-echo "Publishing complete. Frontend build is in frontend/dist."
+echo "Building frontend..."
+(cd SqlForge && npm run build)
+
+echo "Publishing complete. Frontend build is in SqlForge/dist."

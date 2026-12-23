@@ -1,6 +1,8 @@
+import { errorMessage } from '@/lib/errors';
 import { useState, useEffect } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import type { DbProcess, HealthRisk } from '../api';
 import { api, type ConnectionConfig } from '../api';
 import { toast } from 'sonner';
 import { Activity, Users, Clock, Zap, Database, Trash2, RefreshCw, ShieldAlert, ExternalLink, Layout, ShieldCheck, AlertTriangle, History } from 'lucide-react';
@@ -17,9 +19,9 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
     const [connections, setConnections] = useState<ConnectionConfig[]>([]);
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [killPid, setKillPid] = useState<string | null>(null);
-    const [processes, setProcesses] = useState<any[]>([]);
+    const [processes, setProcesses] = useState<DbProcess[]>([]);
     const [healthScore, setHealthScore] = useState<number>(100);
-    const [risks, setRisks] = useState<any[]>([]);
+    const [risks, setRisks] = useState<HealthRisk[]>([]);
     const [auditLoading, setAuditLoading] = useState(false);
 
     useEffect(() => {
@@ -64,8 +66,8 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
             if (!res.success) throw new Error((res as { error?: string }).error || res.message);
             toast.success(`Process ${killPid} terminated.`);
             fetchData();
-        } catch (e: any) {
-            toast.error("Failed to terminate process: " + e.message);
+        } catch (e) {
+            toast.error("Failed to terminate process: " + errorMessage(e));
         }
     };
 

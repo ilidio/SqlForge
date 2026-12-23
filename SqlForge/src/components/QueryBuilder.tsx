@@ -1,3 +1,4 @@
+import { errorMessage } from '@/lib/errors';
 import { useCallback, useEffect, useState, useMemo } from 'react';
 import ReactFlow, {
   Background,
@@ -19,6 +20,8 @@ import { Loader2, Play, Code, Check } from 'lucide-react';
 import { Button } from './ui/button';
 import { Checkbox } from './ui/checkbox';
 import { toast } from 'sonner';
+import { buildJoinSql } from '../lib/buildJoinSql';
+import type { DbType } from '../lib/sqlDialect';
 
 // --- Custom Node ---
 const TableNode = ({ data, id }: NodeProps) => {
@@ -36,7 +39,7 @@ const TableNode = ({ data, id }: NodeProps) => {
       </div>
       
       <div className="p-2 space-y-1 max-h-[300px] overflow-y-auto">
-        {columns.map((col: any) => {
+        {(columns as TableSchema['columns']).map(col => {
             const isSelected = selectedColumns[id]?.includes(col.name);
             return (
                 <div key={col.name} className="flex items-center space-x-2 text-xs hover:bg-slate-100 dark:hover:bg-slate-900 p-1 rounded">
@@ -66,10 +69,11 @@ const TableNode = ({ data, id }: NodeProps) => {
 
 interface QueryBuilderProps {
   connectionId: string;
+  dbType?: DbType;
   onRunQuery: (sql: string) => void;
 }
 
-export function QueryBuilder({ connectionId, onRunQuery }: QueryBuilderProps) {
+export function QueryBuilder({ connectionId, dbType, onRunQuery }: QueryBuilderProps) {
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
   const [loading, setLoading] = useState(true);
@@ -138,8 +142,8 @@ export function QueryBuilder({ connectionId, onRunQuery }: QueryBuilderProps) {
           };
           setNodes([initialNode]);
       }
-    } catch (err: any) {
-      toast.error("Failed to load schema: " + err.message);
+    } catch (err) {
+      toast.error("Failed to load schema: " + errorMessage(err));
     } finally {
       setLoading(false);
     }
@@ -154,38 +158,8 @@ export function QueryBuilder({ connectionId, onRunQuery }: QueryBuilderProps) {
     [setEdges],
   );
 
-  const generateSQL = () => {
-    if (nodes.length === 0) return "-- No tables selected";
-
-    const selectedTables = nodes.map(n => n.id);
-    const joins: string[] = [];
-    
-    // 1. FROM Clause
-    let fromClause = selectedTables[0];
-    
-    // 2. JOINs
-    // Simple logic: If Edge A -> B, generates "JOIN B ON A.pk = B.fk" (Naive)
-    // Better logic: Look at schema FKs or just generic ON 1=1 if unknown
-    // Here we will infer based on the edge.
-    
-    edges.forEach(edge => {
-        const source = edge.source;
-        const target = edge.target;
-        // Try to find a common column or FK
-        // For now, placeholder
-        joins.push(`JOIN ${target} ON ${source}.id = ${target}.${source.toLowerCase()}_id`);
-    });
-
-    // 3. SELECT Clause
-    const selectParts: string[] = [];
-    Object.entries(selectedColumns).forEach(([table, cols]) => {
-        cols.forEach(col => selectParts.push(`${table}.${col}`));
-    });
-    
-    const selectClause = selectParts.length > 0 ? selectParts.join(',\n  ') : '*';
-
-    return `SELECT \n  ${selectClause} \nFROM ${fromClause}\n${joins.join('\n')}`;
-  };
+  const generateSQL = () =>
+    buildJoinSql(nodes.map(n => n.id), availableTables, selectedColumns, dbType);
 
   const handleRun = () => {
       const sql = generateSQL();

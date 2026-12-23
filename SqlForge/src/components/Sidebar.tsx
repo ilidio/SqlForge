@@ -1,5 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { api, type ConnectionConfig } from '../api';
+import { api, type ConnectionConfig, type Favorite } from '../api';
+import { buildTableQuery, quoteIdent } from '@/lib/sqlDialect';
+import { errorMessage } from '@/lib/errors';
+import type { QueryParameter } from '@/lib/queryParams';
 import { Database, Table, Plus, RefreshCw, History, Clock, ChevronRight, ChevronDown, Layers, FileText, Key, Box, Search, Settings, Zap, Cpu, Terminal, Wand2, Activity, Sparkles, Play, Star } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Logo } from './ui/Logo';
@@ -16,7 +19,7 @@ import { toast } from 'sonner';
 
 interface Props {
   onSelectTable: (connId: string, tableName: string) => void;
-  onOpenQuery: (connId: string, sql?: string) => void;
+  onOpenQuery: (connId: string, sql?: string, parameters?: QueryParameter[]) => void;
   onOpenBrowser: (connId: string) => void;
   onOpenDiagram: (connId: string) => void;
   onOpenSchema: (connId: string, tableName: string) => void;
@@ -78,7 +81,7 @@ export const Sidebar: React.FC<Props> = ({
   const { theme, setTheme } = useTheme();
     const [activeTab, setActiveTab] = useState('connections');
     const [history, setHistory] = useState<{id: string, connection_id: string, sql: string, status: string, timestamp: string, duration_ms: number}[]>([]);
-    const [favorites, setFavorites] = useState<any[]>([]);
+    const [favorites, setFavorites] = useState<Favorite[]>([]);
     const [expanded, setExpanded] = useState<Record<string, boolean>>({});
     const [tables, setTables] = useState<Record<string, {name: string, type: string}[]>>({});
     const [loadingIds, setLoadingIds] = useState<Set<string>>(new Set());
@@ -104,6 +107,11 @@ export const Sidebar: React.FC<Props> = ({
         }
     }, []);
   
+      useEffect(() => {
+        window.addEventListener('sqlforge:favorites-changed', loadFavorites);
+        return () => window.removeEventListener('sqlforge:favorites-changed', loadFavorites);
+      }, [loadFavorites]);
+
       useEffect(() => {
         if (activeTab === 'history') loadHistory();
         if (activeTab === 'connections') loadFavorites();
@@ -152,9 +160,9 @@ export const Sidebar: React.FC<Props> = ({
             });
             const t = await api.getTables(conn.id);
             setTables(prev => ({ ...prev, [conn.id!]: t }));
-        } catch (e: any) {
+        } catch (e) {
             console.error(e);
-            setConnectionErrors(prev => ({ ...prev, [conn.id!]: e.response?.data?.detail || e.message }));
+            setConnectionErrors(prev => ({ ...prev, [conn.id!]: errorMessage(e) }));
             // Keep it expanded so error is visible
             setExpanded(prev => ({ ...prev, [conn.id!]: true }));
         } finally {
@@ -221,8 +229,10 @@ export const Sidebar: React.FC<Props> = ({
                                 key={fav.id} 
                                 className="flex items-center gap-2 px-2 py-1 hover:bg-sidebar-accent/50 rounded-md cursor-pointer text-xs group"
                                 onClick={() => {
-                                    if (fav.type === 'table') onSelectTable(fav.connection_id, fav.target);
-                                    if (fav.type === 'query') onOpenQuery(fav.connection_id, fav.target);
+                                    const connId = fav.connection_id || selectedConnectionId || connections[0]?.id;
+                                    if (!connId) return;
+                                    if (fav.type === 'table') onSelectTable(connId, fav.target);
+                                    if (fav.type === 'query') onOpenQuery(connId, fav.target, fav.parameters ?? undefined);
                                 }}
                             >
                                 {fav.type === 'table' ? <Table size={12} className="text-blue-500" /> : <Terminal size={12} className="text-purple-500" />}
@@ -448,7 +458,7 @@ export const Sidebar: React.FC<Props> = ({
                                                                         </ContextMenuTrigger>
                                                                         <ContextMenuContent className="w-56">
                                                                             {(t.type === 'procedure' || t.type === 'function') ? (
-                                                                                <ContextMenuItem onClick={() => onOpenQuery(conn.id!, t.type === 'procedure' ? `CALL ${t.name}();` : `SELECT ${t.name}();`)} className="gap-2 font-bold">
+                                                                                <ContextMenuItem onClick={() => onOpenQuery(conn.id!, t.type === 'procedure' ? `CALL ${quoteIdent(t.name, conn.type)}();` : `SELECT ${quoteIdent(t.name, conn.type)}();`)} className="gap-2 font-bold">
                                                                                     <Play size={14} className="text-emerald-500" /> Script to Editor
                                                                                 </ContextMenuItem>
                                                                             ) : (
@@ -485,13 +495,13 @@ export const Sidebar: React.FC<Props> = ({
                                                                                 </ContextMenuSubTrigger>
                                                                                 <ContextMenuSubContent className="w-48">
                                                                                     {(t.type === 'procedure' || t.type === 'function') ? (
-                                                                                        <ContextMenuItem onClick={() => onOpenQuery(conn.id!, t.type === 'procedure' ? `CALL ${t.name}();` : `SELECT ${t.name}();`)}>EXECUTE Statement</ContextMenuItem>
+                                                                                        <ContextMenuItem onClick={() => onOpenQuery(conn.id!, t.type === 'procedure' ? `CALL ${quoteIdent(t.name, conn.type)}();` : `SELECT ${quoteIdent(t.name, conn.type)}();`)}>EXECUTE Statement</ContextMenuItem>
                                                                                     ) : (
                                                                                         <>
-                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `SELECT * FROM ${t.name} LIMIT 100;`)}>SELECT Statement</ContextMenuItem>
-                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `INSERT INTO ${t.name} (...) VALUES (...);`)}>INSERT Statement</ContextMenuItem>
-                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `UPDATE ${t.name} SET ... WHERE ...;`)}>UPDATE Statement</ContextMenuItem>
-                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `DELETE FROM ${t.name} WHERE ...;`)}>DELETE Statement</ContextMenuItem>
+                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, buildTableQuery(t.name, conn.type, { limit: 100 }))}>SELECT Statement</ContextMenuItem>
+                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `INSERT INTO ${quoteIdent(t.name, conn.type)} (...) VALUES (...);`)}>INSERT Statement</ContextMenuItem>
+                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `UPDATE ${quoteIdent(t.name, conn.type)} SET ... WHERE ...;`)}>UPDATE Statement</ContextMenuItem>
+                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `DELETE FROM ${quoteIdent(t.name, conn.type)} WHERE ...;`)}>DELETE Statement</ContextMenuItem>
                                                                                         </>
                                                                                     )}
                                                                                 </ContextMenuSubContent>

@@ -119,7 +119,7 @@ def test_sql_export_and_unsupported_formats(ro_db):
     body = "".join(database.stream_export_data(ro_db, "t", "sql"))
     assert "INSERT INTO t (i) VALUES (1);" in body
     with pytest.raises(ValueError):
-        database.stream_export_data(ro_db, "t", "dbf")
+        database.stream_export_data(ro_db, "t", "parquet")
 
 
 @pytest.mark.parametrize("value", ["INT); DROP TABLE t; --", "TEXT REFERENCES x(id)"])

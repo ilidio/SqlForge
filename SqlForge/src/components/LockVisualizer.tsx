@@ -1,3 +1,4 @@
+import { errorMessage } from '@/lib/errors';
 import { useCallback, useEffect, useState } from 'react';
 import ReactFlow, {
   Background,
@@ -135,16 +136,16 @@ export function LockVisualizer({ connectionId }: LockVisualizerProps) {
             }
 
             const flowNodes: Node[] = data.nodes.map(n => ({
-                id: n.id,
+                id: String(n.id),
                 type: 'lockNode',
-                data: { ...n, onKill: () => setKillTarget(n.id) },
+                data: { ...n, onKill: () => setKillTarget(String(n.id)) },
                 position: { x: 0, y: 0 }
             }));
 
             const flowEdges: Edge[] = data.edges.map(e => ({
                 id: e.id,
-                source: e.source,
-                target: e.target,
+                source: String(e.source),
+                target: String(e.target),
                 type: 'smoothstep',
                 animated: true,
                 style: { stroke: '#ef4444', strokeWidth: 2 },
@@ -157,7 +158,7 @@ export function LockVisualizer({ connectionId }: LockVisualizerProps) {
             setNodes(layout.nodes);
             setEdges(layout.edges);
 
-        } catch (e: any) {
+        } catch (e) {
             console.error(e);
         } finally {
             setLoading(false);
@@ -177,8 +178,8 @@ export function LockVisualizer({ connectionId }: LockVisualizerProps) {
             if (!res.success) throw new Error((res as { error?: string }).error || res.message);
             toast.success(`Session ${killTarget} killed.`);
             setRefreshKey(prev => prev + 1);
-        } catch (e: any) {
-            toast.error("Failed to kill session: " + e.message);
+        } catch (e) {
+            toast.error("Failed to kill session: " + errorMessage(e));
         } finally {
             setKillTarget(null);
         }
@@ -227,6 +228,6 @@ export function LockVisualizer({ connectionId }: LockVisualizerProps) {
 }
 
 // Icon helper since I missed importing it
-const CheckCircleIcon = ({ size, className }: any) => (
+const CheckCircleIcon = ({ size, className }: { size?: number; className?: string }) => (
     <svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
 );

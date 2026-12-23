@@ -103,6 +103,10 @@ export const ConnectionModal: React.FC<Props> = ({ isOpen, onClose, onSave, edit
   const ssh = config.ssh ?? { enabled: false, host: '', port: 22, username: '' };
   const setSsh = (patch: Partial<typeof ssh>) => setConfig({ ...config, ssh: { ...ssh, ...patch } });
 
+  const ssl = config.ssl ?? { enabled: false, mode: 'require' as const };
+  const setSsl = (patch: Partial<typeof ssl>) => setConfig({ ...config, ssl: { ...ssl, ...patch } });
+  const sslPaths = [['ca_path', 'CA certificate'], ['cert_path', 'Client certificate'], ['key_path', 'Client key']] as const;
+
   const dbTypes = [
     { id: 'sqlite', name: 'SQLite', icon: Database },
     { id: 'postgresql', name: 'PostgreSQL', icon: Server },
@@ -258,6 +262,33 @@ export const ConnectionModal: React.FC<Props> = ({ isOpen, onClose, onSave, edit
                   <Label htmlFor="password">Password</Label>
                   <Input id="password" type="password" value={config.password} onChange={e => setConfig({...config, password: e.target.value})} />
                 </div>
+                <label className="col-span-6 flex items-center gap-2.5 cursor-pointer">
+                  <Checkbox id="ssl-enabled" checked={ssl.enabled} onCheckedChange={(c) => setSsl({ enabled: c === true })} />
+                  <span className="text-xs font-semibold">Use SSL/TLS</span>
+                </label>
+                {ssl.enabled && (
+                  <>
+                    <div className="col-span-6 grid gap-2">
+                      <Label htmlFor="ssl-mode">Verification</Label>
+                      <select
+                        id="ssl-mode"
+                        className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                        value={ssl.mode}
+                        onChange={e => setSsl({ mode: e.target.value as typeof ssl.mode })}
+                      >
+                        <option value="require">Require (encrypt only)</option>
+                        <option value="verify-ca">Verify certificate authority</option>
+                        <option value="verify-full">Verify authority and host name</option>
+                      </select>
+                    </div>
+                    {sslPaths.map(([field, label]) => (
+                      <div key={field} className="col-span-6 grid gap-2">
+                        <Label htmlFor={`ssl-${field}`}>{label} path (optional)</Label>
+                        <Input id={`ssl-${field}`} value={ssl[field] ?? ''} onChange={e => setSsl({ [field]: e.target.value || undefined })} />
+                      </div>
+                    ))}
+                  </>
+                )}
                 <label className="col-span-6 flex items-center gap-2.5 cursor-pointer">
                   <Checkbox id="ssh-enabled" checked={ssh.enabled} onCheckedChange={(c) => setSsh({ enabled: c === true })} />
                   <span className="text-xs font-semibold">Connect through an SSH tunnel</span>
