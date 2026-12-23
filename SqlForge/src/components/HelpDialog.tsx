@@ -13,7 +13,7 @@ interface HelpDialogProps {
 export default function HelpDialog({ open, onOpenChange, initialTab = 'shortcuts' }: HelpDialogProps) {
     const shortcuts = [
         { key: '⌘ + K', desc: 'Open Command Palette' },
-        { key: '⌘ + Q', desc: 'New Query Tab' },
+        { key: '⌘ + T', desc: 'New Query Tab' },
         { key: '⌘ + N', desc: 'New Connection' },
         { key: '⌘ + ,', desc: 'Open Settings' },
         { key: '⌘ + Enter', desc: 'Execute Query' },

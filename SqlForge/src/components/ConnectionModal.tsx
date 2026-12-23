@@ -56,6 +56,8 @@ export const ConnectionModal: React.FC<Props> = ({ isOpen, onClose, onSave, edit
     }
   };
 
+  const [msg, setMsg] = useState('');
+
   useEffect(() => {
     if (editingConnection) {
         setConfig(editingConnection);
@@ -73,8 +75,9 @@ export const ConnectionModal: React.FC<Props> = ({ isOpen, onClose, onSave, edit
             read_only: false
         });
     }
+    // A result from the previous opening says nothing about this connection.
+    setMsg('');
   }, [editingConnection, isOpen]);
-  const [msg, setMsg] = useState('');
   const [testing, setTesting] = useState(false);
 
   const handleSave = async () => {
@@ -99,6 +102,13 @@ export const ConnectionModal: React.FC<Props> = ({ isOpen, onClose, onSave, edit
       setTesting(false);
     }
   };
+
+  const ssh = config.ssh ?? { enabled: false, host: '', port: 22, username: '' };
+  const setSsh = (patch: Partial<typeof ssh>) => setConfig({ ...config, ssh: { ...ssh, ...patch } });
+
+  const ssl = config.ssl ?? { enabled: false, mode: 'require' as const };
+  const setSsl = (patch: Partial<typeof ssl>) => setConfig({ ...config, ssl: { ...ssl, ...patch } });
+  const sslPaths = [['ca_path', 'CA certificate'], ['cert_path', 'Client certificate'], ['key_path', 'Client key']] as const;
 
   const dbTypes = [
     { id: 'sqlite', name: 'SQLite', icon: Database },
@@ -255,6 +265,61 @@ export const ConnectionModal: React.FC<Props> = ({ isOpen, onClose, onSave, edit
                   <Label htmlFor="password">Password</Label>
                   <Input id="password" type="password" value={config.password} onChange={e => setConfig({...config, password: e.target.value})} />
                 </div>
+                <label className="col-span-6 flex items-center gap-2.5 cursor-pointer">
+                  <Checkbox id="ssl-enabled" checked={ssl.enabled} onCheckedChange={(c) => setSsl({ enabled: c === true })} />
+                  <span className="text-xs font-semibold">Use SSL/TLS</span>
+                </label>
+                {ssl.enabled && (
+                  <>
+                    <div className="col-span-6 grid gap-2">
+                      <Label htmlFor="ssl-mode">Verification</Label>
+                      <select
+                        id="ssl-mode"
+                        className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                        value={ssl.mode}
+                        onChange={e => setSsl({ mode: e.target.value as typeof ssl.mode })}
+                      >
+                        <option value="require">Require (encrypt only)</option>
+                        <option value="verify-ca">Verify certificate authority</option>
+                        <option value="verify-full">Verify authority and host name</option>
+                      </select>
+                    </div>
+                    {sslPaths.map(([field, label]) => (
+                      <div key={field} className="col-span-6 grid gap-2">
+                        <Label htmlFor={`ssl-${field}`}>{label} path (optional)</Label>
+                        <Input id={`ssl-${field}`} value={ssl[field] ?? ''} onChange={e => setSsl({ [field]: e.target.value || undefined })} />
+                      </div>
+                    ))}
+                  </>
+                )}
+                <label className="col-span-6 flex items-center gap-2.5 cursor-pointer">
+                  <Checkbox id="ssh-enabled" checked={ssh.enabled} onCheckedChange={(c) => setSsh({ enabled: c === true })} />
+                  <span className="text-xs font-semibold">Connect through an SSH tunnel</span>
+                </label>
+                {ssh.enabled && (
+                  <>
+                    <div className="col-span-4 grid gap-2">
+                      <Label htmlFor="ssh-host">SSH Host</Label>
+                      <Input id="ssh-host" value={ssh.host} onChange={e => setSsh({ host: e.target.value })} />
+                    </div>
+                    <div className="col-span-2 grid gap-2">
+                      <Label htmlFor="ssh-port">SSH Port</Label>
+                      <Input id="ssh-port" type="number" value={ssh.port} onChange={e => setSsh({ port: parseInt(e.target.value) || 22 })} />
+                    </div>
+                    <div className="col-span-3 grid gap-2">
+                      <Label htmlFor="ssh-username">SSH Username</Label>
+                      <Input id="ssh-username" value={ssh.username} onChange={e => setSsh({ username: e.target.value })} />
+                    </div>
+                    <div className="col-span-3 grid gap-2">
+                      <Label htmlFor="ssh-password">SSH Password</Label>
+                      <Input id="ssh-password" type="password" value={ssh.password ?? ''} onChange={e => setSsh({ password: e.target.value })} />
+                    </div>
+                    <div className="col-span-6 grid gap-2">
+                      <Label htmlFor="ssh-key">Private key path (optional)</Label>
+                      <Input id="ssh-key" value={ssh.private_key_path ?? ''} onChange={e => setSsh({ private_key_path: e.target.value })} placeholder="/Users/name/.ssh/id_ed25519" />
+                    </div>
+                  </>
+                )}
               </div>
             )}
 

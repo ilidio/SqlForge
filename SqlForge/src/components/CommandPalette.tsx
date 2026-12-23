@@ -23,12 +23,13 @@ export const CommandPalette: React.FC<Props> = ({ open, onOpenChange, onAction }
     const [selectedIndex, setSelectedIndex] = useState(0);
 
     const commands: Command[] = [
-        { id: 'new-query', label: 'New Query', description: 'Open a new SQL editor tab', icon: <Terminal size={16}/>, shortcut: '⌘Q', action: () => onAction('new_query') },
+        { id: 'new-query', label: 'New Query', description: 'Open a new SQL editor tab', icon: <Terminal size={16}/>, shortcut: '⌘T', action: () => onAction('new_query') },
         { id: 'new-conn', label: 'New Connection', description: 'Set up a new database connection', icon: <Plus size={16}/>, shortcut: '⌘N', action: () => onAction('new_connection') },
         { id: 'settings', label: 'Open Settings', description: 'Configure application preferences', icon: <Settings size={16}/>, shortcut: '⌘,', action: () => onAction('open_settings') },
         { id: 'ai-chat', label: 'Ask AI Copilot', description: 'Generate SQL using natural language', icon: <Sparkles size={16} className="text-purple-500"/>, action: () => onAction('ai_copilot') },
+        { id: 'multi-query', label: 'Run on Several Connections', description: 'Run one query on several databases and compare the results', icon: <Zap size={16}/>, action: () => onAction('multi_query') },
         { id: 'refresh', label: 'Refresh Metadata', description: 'Reload tables and schemas from database', icon: <Zap size={16} className="text-amber-500"/>, action: () => onAction('refresh') },
-        { id: 'docs', label: 'Documentation', description: 'Open SqlForge documentation', icon: <FileText size={16}/>, action: () => onAction('docs') },
+        { id: 'docs', label: 'Documentation', description: 'Open SqlForge documentation', icon: <FileText size={16}/>, action: () => onAction('open_docs') },
         { id: 'toggle-sidebar', label: 'Toggle Sidebar', description: 'Show or hide the Object Browser', icon: <Zap size={16}/>, shortcut: 'F8', action: () => onAction('toggle_sidebar') },
         { id: 'toggle-theme', label: 'Toggle Theme', description: 'Switch between light and dark mode', icon: <Zap size={16}/>, action: () => onAction('toggle_theme') },
     ];

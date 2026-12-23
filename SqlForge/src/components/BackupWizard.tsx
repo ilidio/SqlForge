@@ -1,3 +1,4 @@
+import { errorMessage } from '@/lib/errors';
 import { useState, useEffect } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -60,9 +61,9 @@ export default function BackupWizard({ open, onOpenChange, mode }: BackupWizardP
             setProgress(100);
             setStatus('Operation completed successfully.');
             toast.success("Done!");
-        } catch (e: any) {
+        } catch (e) {
             setStatus('Operation failed.');
-            toast.error(`Error: ${e.message}`);
+            toast.error(`Error: ${errorMessage(e)}`);
         } finally {
             setLoading(false);
         }

@@ -2,7 +2,7 @@
 # Script to remove local SQLite database files (excluding metadata by default)
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
-BACKEND_DIR="$DIR/../backend"
+BACKEND_DIR="$DIR/../SqlForge-Backend"
 METADATA_DB="sqlforge_metadata.db"
 
 DELETE_ALL=false

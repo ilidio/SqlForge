@@ -26,7 +26,7 @@ SqlForge follows a modular, service-oriented desktop architecture with a local b
 
 ---
 
-## Backend Responsibilities (`backend/`)
+## Backend Responsibilities (`SqlForge-Backend/`)
 
 The backend acts as the **execution engine** and **security boundary**.
 
@@ -39,10 +39,10 @@ Core services:
 
 ---
 
-## Frontend Responsibilities (`frontend/`)
+## Frontend Responsibilities (`SqlForge/`)
 
 The frontend is responsible for:
-- **UI Rendering:** React 19 with Tailwind CSS 4.
+- **UI Rendering:** React 18 with Tailwind CSS 4.
 - **Editor Experience:** SQL highlighting and formatting.
 - **Command Palette:** Global action registry.
 - **Theme Engine:** OKLCH-based high-contrast styling.
@@ -63,7 +63,9 @@ The frontend is responsible for:
 ## Security Model
 
 - Credentials stored encrypted at rest.
-- SSL/TLS enforced for all remote connections.
+- SSL/TLS configurable per connection (`require`, `verify-ca`, `verify-full`); modes a driver can't honour are refused.
+- The local API accepts only the app's own origins and hosts; the packaged app authenticates with a per-launch token.
+- Read-only connections are enforced by the backend.
 - SSH tunneling support for secure perimeter access.
 
 ---

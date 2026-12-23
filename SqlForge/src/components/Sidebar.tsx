@@ -1,5 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { api, type ConnectionConfig } from '../api';
+import { useSidebarData } from '../hooks/useSidebarData';
+import { useConnectionTree } from '../hooks/useConnectionTree';
+import { buildTableQuery, quoteIdent } from '@/lib/sqlDialect';
+import type { QueryParameter } from '@/lib/queryParams';
 import { Database, Table, Plus, RefreshCw, History, Clock, ChevronRight, ChevronDown, Layers, FileText, Key, Box, Search, Settings, Zap, Cpu, Terminal, Wand2, Activity, Sparkles, Play, Star } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Logo } from './ui/Logo';
@@ -16,7 +20,7 @@ import { toast } from 'sonner';
 
 interface Props {
   onSelectTable: (connId: string, tableName: string) => void;
-  onOpenQuery: (connId: string, sql?: string) => void;
+  onOpenQuery: (connId: string, sql?: string, parameters?: QueryParameter[]) => void;
   onOpenBrowser: (connId: string) => void;
   onOpenDiagram: (connId: string) => void;
   onOpenSchema: (connId: string, tableName: string) => void;
@@ -77,95 +81,10 @@ export const Sidebar: React.FC<Props> = ({
 }) => {
   const { theme, setTheme } = useTheme();
     const [activeTab, setActiveTab] = useState('connections');
-    const [history, setHistory] = useState<{id: string, connection_id: string, sql: string, status: string, timestamp: string, duration_ms: number}[]>([]);
-    const [favorites, setFavorites] = useState<any[]>([]);
-    const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-    const [tables, setTables] = useState<Record<string, {name: string, type: string}[]>>({});
-    const [loadingIds, setLoadingIds] = useState<Set<string>>(new Set());
-    const [connectionErrors, setConnectionErrors] = useState<Record<string, string>>({});
     const [searchTerm, setSearchTerm] = useState('');
-  
-    const loadHistory = async () => {
-      // Keep local loading for history
-      try {
-          const data = await api.getHistory();
-          setHistory(data);
-      } catch (e) {
-          console.error(e);
-      }
-    };
-
-    const loadFavorites = React.useCallback(async () => {
-        try {
-            const data = await api.getFavorites();
-            setFavorites(data);
-        } catch (e) {
-            console.error(e);
-        }
-    }, []);
-  
-      useEffect(() => {
-        if (activeTab === 'history') loadHistory();
-        if (activeTab === 'connections') loadFavorites();
-      }, [activeTab, loadFavorites]);
-    
-      useEffect(() => {
-        // Clear tables and collapse for offline connections
-        Object.entries(healthStatuses).forEach(([id, status]) => {
-          if (status === 'offline') {
-            if (tables[id]) {
-              setTables(prev => {
-                const next = { ...prev };
-                delete next[id];
-                return next;
-              });
-            }
-            if (expanded[id]) {
-              setExpanded(prev => ({ ...prev, [id]: false }));
-            }
-          }
-        });
-      }, [healthStatuses]);
-    
-      const toggleConnection = async (conn: ConnectionConfig) => {
-        if (!conn.id) return;
-        onSelectConnection?.(conn.id);
-        
-        const isExpanded = expanded[conn.id];
-        const isConnected = healthStatuses[conn.id] === 'online';
-    
-        // If trying to expand an offline connection, trigger connect instead
-        if (!isExpanded && !isConnected) {
-          onConnect?.(conn.id);
-          return;
-        }
-    
-        setExpanded(prev => ({ ...prev, [conn.id!]: !isExpanded }));
-        // If we are expanding and don't have tables (or had an error), try to fetch
-    if (!isExpanded && (!tables[conn.id] || connectionErrors[conn.id])) {
-        setLoadingIds(prev => new Set(prev).add(conn.id!));
-        try {
-            setConnectionErrors(prev => {
-                const next = { ...prev };
-                delete next[conn.id!];
-                return next;
-            });
-            const t = await api.getTables(conn.id);
-            setTables(prev => ({ ...prev, [conn.id!]: t }));
-        } catch (e: any) {
-            console.error(e);
-            setConnectionErrors(prev => ({ ...prev, [conn.id!]: e.response?.data?.detail || e.message }));
-            // Keep it expanded so error is visible
-            setExpanded(prev => ({ ...prev, [conn.id!]: true }));
-        } finally {
-            setLoadingIds(prev => {
-                const next = new Set(prev);
-                next.delete(conn.id!);
-                return next;
-            });
-        }
-    }
-  };
+    const { history, favorites, loadHistory, loadFavorites, removeFavorite } = useSidebarData(activeTab);
+    const { expanded, tables, loadingIds, connectionErrors, toggleConnection, setGroupExpanded } =
+        useConnectionTree(healthStatuses, onSelectConnection, onConnect);
 
   const getIconForTable = (type: string) => {
       if (type === 'view') return <FileText size={13} className="text-amber-500/80" />;
@@ -221,8 +140,10 @@ export const Sidebar: React.FC<Props> = ({
                                 key={fav.id} 
                                 className="flex items-center gap-2 px-2 py-1 hover:bg-sidebar-accent/50 rounded-md cursor-pointer text-xs group"
                                 onClick={() => {
-                                    if (fav.type === 'table') onSelectTable(fav.connection_id, fav.target);
-                                    if (fav.type === 'query') onOpenQuery(fav.connection_id, fav.target);
+                                    const connId = fav.connection_id || selectedConnectionId || connections[0]?.id;
+                                    if (!connId) return;
+                                    if (fav.type === 'table') onSelectTable(connId, fav.target);
+                                    if (fav.type === 'query') onOpenQuery(connId, fav.target, fav.parameters ?? undefined);
                                 }}
                             >
                                 {fav.type === 'table' ? <Table size={12} className="text-blue-500" /> : <Terminal size={12} className="text-purple-500" />}
@@ -233,7 +154,7 @@ export const Sidebar: React.FC<Props> = ({
                                     className="h-4 w-4 opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive"
                                     onClick={(e) => {
                                         e.stopPropagation();
-                                        api.removeFavorite(fav.id).then(() => loadFavorites());
+                                        removeFavorite(fav.id);
                                     }}
                                 >
                                     <X size={10} />
@@ -425,7 +346,7 @@ export const Sidebar: React.FC<Props> = ({
                                                             className="flex items-center gap-1.5 px-1 py-1 text-[10px] font-bold text-muted-foreground/60 uppercase tracking-tighter cursor-pointer hover:text-foreground transition-colors"
                                                             onClick={(e) => {
                                                                 e.stopPropagation();
-                                                                setExpanded(prev => ({ ...prev, [groupKey]: !isGroupExpanded }));
+                                                                setGroupExpanded(groupKey, !isGroupExpanded);
                                                             }}
                                                         >
                                                             {isGroupExpanded ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
@@ -448,7 +369,7 @@ export const Sidebar: React.FC<Props> = ({
                                                                         </ContextMenuTrigger>
                                                                         <ContextMenuContent className="w-56">
                                                                             {(t.type === 'procedure' || t.type === 'function') ? (
-                                                                                <ContextMenuItem onClick={() => onOpenQuery(conn.id!, t.type === 'procedure' ? `CALL ${t.name}();` : `SELECT ${t.name}();`)} className="gap-2 font-bold">
+                                                                                <ContextMenuItem onClick={() => onOpenQuery(conn.id!, t.type === 'procedure' ? `CALL ${quoteIdent(t.name, conn.type)}();` : `SELECT ${quoteIdent(t.name, conn.type)}();`)} className="gap-2 font-bold">
                                                                                     <Play size={14} className="text-emerald-500" /> Script to Editor
                                                                                 </ContextMenuItem>
                                                                             ) : (
@@ -485,13 +406,13 @@ export const Sidebar: React.FC<Props> = ({
                                                                                 </ContextMenuSubTrigger>
                                                                                 <ContextMenuSubContent className="w-48">
                                                                                     {(t.type === 'procedure' || t.type === 'function') ? (
-                                                                                        <ContextMenuItem onClick={() => onOpenQuery(conn.id!, t.type === 'procedure' ? `CALL ${t.name}();` : `SELECT ${t.name}();`)}>EXECUTE Statement</ContextMenuItem>
+                                                                                        <ContextMenuItem onClick={() => onOpenQuery(conn.id!, t.type === 'procedure' ? `CALL ${quoteIdent(t.name, conn.type)}();` : `SELECT ${quoteIdent(t.name, conn.type)}();`)}>EXECUTE Statement</ContextMenuItem>
                                                                                     ) : (
                                                                                         <>
-                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `SELECT * FROM ${t.name} LIMIT 100;`)}>SELECT Statement</ContextMenuItem>
-                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `INSERT INTO ${t.name} (...) VALUES (...);`)}>INSERT Statement</ContextMenuItem>
-                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `UPDATE ${t.name} SET ... WHERE ...;`)}>UPDATE Statement</ContextMenuItem>
-                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `DELETE FROM ${t.name} WHERE ...;`)}>DELETE Statement</ContextMenuItem>
+                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, buildTableQuery(t.name, conn.type, { limit: 100 }))}>SELECT Statement</ContextMenuItem>
+                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `INSERT INTO ${quoteIdent(t.name, conn.type)} (...) VALUES (...);`)}>INSERT Statement</ContextMenuItem>
+                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `UPDATE ${quoteIdent(t.name, conn.type)} SET ... WHERE ...;`)}>UPDATE Statement</ContextMenuItem>
+                                                                                            <ContextMenuItem onClick={() => onOpenQuery(conn.id!, `DELETE FROM ${quoteIdent(t.name, conn.type)} WHERE ...;`)}>DELETE Statement</ContextMenuItem>
                                                                                         </>
                                                                                     )}
                                                                                 </ContextMenuSubContent>

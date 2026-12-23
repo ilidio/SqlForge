@@ -5,7 +5,12 @@ import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { api } from '../api';
+import { queryError } from '@/lib/queryResult';
+import { previewSql, type BatchOperation } from '@/lib/sqlPreview';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Checkbox } from '@/components/ui/checkbox';
+import { rowsFromTsv, toTsv } from '@/lib/clipboard';
+import { errorMessage } from '@/lib/errors';
 
 interface Props {
   connectionId: string;
@@ -43,12 +48,15 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
   const [hasClipboardData, setHasClipboardData] = useState(false);
   const [editValue, setEditValue] = useState<string>('');
   const [applying, setApplying] = useState(false);
+  // Operations awaiting the user's confirmation; nothing runs until then.
+  const [pending, setPending] = useState<{ kind: 'apply' | 'paste', operations: BatchOperation[] } | null>(null);
 
   useEffect(() => {
     setChanges({});
     setDeletedRows(new Set());
     setSelectedRows(new Set());
     setEditingCell(null);
+    setPending(null);
     setHasClipboardData(!!localStorage.getItem('sqlforge_clipboard'));
   }, [data]);
 
@@ -64,10 +72,12 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
           data: rowsToCopy
       }));
       setHasClipboardData(true);
-      toast.success(`${rowsToCopy.length} rows copied to local buffer.`);
+      // Also as TSV, so the rows paste straight into Excel / Google Sheets.
+      navigator.clipboard?.writeText(toTsv(data.columns, rowsToCopy)).catch(() => toast.warning("Could not write to the system clipboard."));
+      toast.success(`${rowsToCopy.length} rows copied.`);
   };
 
-  const handlePasteRows = async () => {
+  const handlePasteRows = () => {
       if (!connectionId || !tableName) {
           toast.warning("Select a target table first.");
           return;
@@ -79,25 +89,26 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
       }
       try {
           const { data: buffer } = JSON.parse(raw);
-          setApplying(true);
-          const operations = buffer.map((row: any) => ({
-              type: 'insert',
-              table: tableName,
-              data: row
-          }));
-          
-          const res = await api.runBatchQueries(connectionId, operations);
-          const errors = res.results.filter((r: any) => !r.success);
-          if (errors.length > 0) {
-              toast.error(`Failed to paste some rows: ${errors[0].error}`);
-          } else {
-              toast.success(`Successfully pasted ${buffer.length} rows into ${tableName}!`);
-              onRefresh?.();
+          setPending({
+              kind: 'paste',
+              operations: buffer.map((row: Record<string, unknown>) => ({ type: 'insert', table: tableName, data: row }))
+          });
+      } catch (e) {
+          toast.error("Paste failed: " + errorMessage(e));
+      }
+  };
+
+  const handlePasteSpreadsheet = async () => {
+      if (!tableName || !data) return;
+      try {
+          const rows = rowsFromTsv(await navigator.clipboard.readText(), data.columns);
+          if (rows.length === 0) {
+              toast.warning("The clipboard has no rows.");
+              return;
           }
-      } catch (e: any) {
-          toast.error("Paste failed: " + e.message);
-      } finally {
-          setApplying(false);
+          setPending({ kind: 'paste', operations: rows.map(row => ({ type: 'insert', table: tableName, data: row })) });
+      } catch (e) {
+          toast.error("Paste failed: " + errorMessage(e));
       }
   };
 
@@ -130,50 +141,54 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
     }
   }));
 
-  const handleApplyChanges = async () => {
+  const handleApplyChanges = () => {
     if (!connectionId || !tableName || !data) return;
-    setApplying(true);
-    
-    try {
-        const operations: any[] = [];
-        Array.from(deletedRows).forEach(rowIndex => {
-            const originalRow = data.rows[rowIndex];
-            operations.push({ type: 'delete', table: tableName, where: originalRow });
+    const operations: BatchOperation[] = [];
+    Array.from(deletedRows).forEach(rowIndex => {
+        operations.push({ type: 'delete', table: tableName, where: data.rows[rowIndex] });
+    });
+
+    const rowIndices = new Set(Object.keys(changes).map(k => k.split('-')[0]));
+    for (const idxStr of Array.from(rowIndices)) {
+        const rowIndex = parseInt(idxStr);
+        if (deletedRows.has(rowIndex)) continue;
+
+        const updates: Record<string, unknown> = {};
+        Object.keys(changes).forEach(key => {
+            const [r, col] = key.split('-');
+            if (parseInt(r) === rowIndex) {
+                updates[col] = changes[key];
+            }
         });
 
-        const rowIndices = new Set(Object.keys(changes).map(k => k.split('-')[0]));
-        for (const idxStr of Array.from(rowIndices)) {
-            const rowIndex = parseInt(idxStr);
-            if (deletedRows.has(rowIndex)) continue;
-            
-            const originalRow = data.rows[rowIndex];
-            const updates: Record<string, any> = {};
-            Object.keys(changes).forEach(key => {
-                const [r, col] = key.split('-');
-                if (parseInt(r) === rowIndex) {
-                    updates[col] = changes[key];
-                }
-            });
-
-            if (Object.keys(updates).length > 0) {
-                operations.push({ type: 'update', table: tableName, data: updates, where: originalRow });
-            }
+        if (Object.keys(updates).length > 0) {
+            operations.push({ type: 'update', table: tableName, data: updates, where: data.rows[rowIndex] });
         }
+    }
 
-        if (operations.length > 0) {
-            const res = await api.runBatchQueries(connectionId, operations);
-            const errors = res.results.filter(r => !r.success);
-            if (errors.length > 0) {
-                toast.error(`Failed to apply changes: ${errors[0].error}`);
-            } else {
-                toast.success("Changes applied successfully!");
-                setChanges({});
-                setDeletedRows(new Set());
-                onRefresh?.();
-            }
+    if (operations.length > 0) setPending({ kind: 'apply', operations });
+  };
+
+  const executePending = async () => {
+    if (!pending) return;
+    const { kind, operations } = pending;
+    setPending(null);
+    setApplying(true);
+    try {
+        const res = await api.runBatchQueries(connectionId, operations);
+        const errors = res.results.filter(r => !r.success);
+        if (errors.length > 0) {
+            toast.error(`${kind === 'paste' ? 'Failed to paste rows' : 'Failed to apply changes'}: ${errors[0].error}`);
+        } else {
+            toast.success(kind === 'paste'
+                ? `Successfully pasted ${operations.length} rows into ${tableName}!`
+                : "Changes applied successfully!");
+            setChanges({});
+            setDeletedRows(new Set());
+            onRefresh?.();
         }
-    } catch (e: any) {
-        toast.error(`Error: ${e.message}`);
+    } catch (e) {
+        toast.error(`Error: ${errorMessage(e)}`);
     } finally {
         setApplying(false);
     }
@@ -196,7 +211,15 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
   const saveEdit = () => {
     if (editingCell) {
         const key = `${editingCell.rowIndex}-${editingCell.column}`;
-        setChanges(prev => ({ ...prev, [key]: editValue }));
+        const original = data?.rows[editingCell.rowIndex][editingCell.column];
+        setChanges(prev => {
+            const current = key in prev ? prev[key] : original;
+            // Leaving the editor without typing must not turn NULL into '' or stringify a value.
+            if (editValue === String(current ?? '')) return prev;
+            const next = { ...prev, [key]: editValue };
+            if (editValue === String(original ?? '') && original !== null) delete next[key];
+            return next;
+        });
         setEditingCell(null);
     }
   };
@@ -229,7 +252,7 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
     );
   }
 
-  if (data.error) {
+  if (queryError(data)) {
       return (
         <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-destructive/5">
             <AlertCircle size={32} className="mb-4 text-destructive opacity-80" />
@@ -252,8 +275,8 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
   }
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-background">
-      {(hasChanges || selectedRows.size > 0 || hasClipboardData) && (
+    <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-background">
+      {(hasChanges || selectedRows.size > 0 || hasClipboardData || tableName) && (
           <div className="bg-muted/30 border-b px-4 py-1.5 flex items-center justify-between animate-in fade-in slide-in-from-top-1 h-10">
               <div className="flex items-center gap-4">
                   {selectedRows.size > 0 && (
@@ -280,6 +303,11 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
                           <ClipboardPaste size={12} /> Paste into {tableName}
                       </Button>
                   )}
+                  {tableName && (
+                      <Button variant="outline" size="sm" className="h-7 text-[10px] gap-1.5" onClick={handlePasteSpreadsheet} disabled={applying} title="Insert rows copied from Excel or Google Sheets">
+                          <ClipboardPaste size={12} /> Paste from spreadsheet
+                      </Button>
+                  )}
                   {hasChanges && (
                       <>
                         <Button variant="ghost" size="sm" className="h-7 text-[10px]" onClick={() => { setChanges({}); setDeletedRows(new Set()); }} disabled={applying}>Discard</Button>
@@ -290,7 +318,25 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
           </div>
       )}
 
-      <ScrollArea className="flex-1" ref={scrollAreaRef}>
+      <Dialog open={!!pending} onOpenChange={(open) => !open && setPending(null)}>
+          <DialogContent className="max-w-2xl">
+              <DialogHeader>
+                  <DialogTitle>Review changes</DialogTitle>
+                  <DialogDescription>
+                      {pending?.operations.length} statement(s) will run against {tableName} in a single transaction.
+                  </DialogDescription>
+              </DialogHeader>
+              <pre className="bg-muted p-3 rounded-md text-[11px] font-mono max-h-[300px] overflow-auto">
+                  {pending && previewSql(pending.operations)}
+              </pre>
+              <DialogFooter>
+                  <Button variant="ghost" size="sm" onClick={() => setPending(null)}>Cancel</Button>
+                  <Button size="sm" onClick={executePending}>Execute</Button>
+              </DialogFooter>
+          </DialogContent>
+      </Dialog>
+
+      <ScrollArea className="flex-1 min-h-0" ref={scrollAreaRef}>
         <table className="w-full text-left border-collapse text-xs whitespace-nowrap font-mono">
           <thead className="sticky top-0 bg-muted/80 backdrop-blur-md shadow-sm z-10">
             <tr className="border-b border-border">
@@ -416,19 +462,21 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
                       <span>Truncated to first {data.row_limit ?? data.rows.length} rows</span>
                   </div>
               )}
-              <div className="flex items-center gap-2 border-l border-border/50 pl-4">
-                  <span className="text-[9px] uppercase tracking-wider font-bold opacity-60">Page Size:</span>
-                  <input 
-                    type="number" 
-                    className="w-12 h-6 bg-background border rounded px-1.5 text-xs text-foreground font-bold focus:ring-1 focus:ring-primary outline-none"
-                    value={pageSize}
-                    onChange={(e) => onPageSizeChange?.(parseInt(e.target.value) || 0)}
-                    onKeyDown={(e) => e.key === 'Enter' && onRefresh?.()}
-                  />
-                  <Button variant="ghost" size="icon-sm" className="h-6 w-6 hover:bg-background" onClick={onRefresh} title="Refresh with new page size">
-                      <RotateCcw size={10} />
-                  </Button>
-              </div>
+              {onPageSizeChange && (
+                  <div className="flex items-center gap-2 border-l border-border/50 pl-4">
+                      <span className="text-[9px] uppercase tracking-wider font-bold opacity-60">Page Size:</span>
+                      <input 
+                        type="number" 
+                        className="w-12 h-6 bg-background border rounded px-1.5 text-xs text-foreground font-bold focus:ring-1 focus:ring-primary outline-none"
+                        value={pageSize}
+                        onChange={(e) => onPageSizeChange(parseInt(e.target.value) || 0)}
+                        onKeyDown={(e) => e.key === 'Enter' && onRefresh?.()}
+                      />
+                      <Button variant="ghost" size="icon-sm" className="h-6 w-6 hover:bg-background" onClick={onRefresh} title="Refresh with new page size">
+                          <RotateCcw size={10} />
+                      </Button>
+                  </div>
+              )}
 
               {onPageChange && (
                   <div className="flex items-center gap-1 border-l border-border/50 pl-4">

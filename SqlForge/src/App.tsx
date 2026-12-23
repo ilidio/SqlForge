@@ -28,30 +28,19 @@ import { api, type ConnectionConfig } from './api';
 import { useTheme } from './lib/ThemeContext';
 import { Toaster, toast } from 'sonner';
 import { X, Database, Plus } from 'lucide-react';
+import { useConnections } from './hooks/useConnections';
+import { useConnectionHealth } from './hooks/useConnectionHealth';
+import { useTabs } from './hooks/useTabs';
+import { MultiQueryDialog } from './components/MultiQueryDialog';
+import { isSqlDb } from './lib/sqlDialect';
+import { errorMessage } from './lib/errors';
+import { useTaskFailureAlerts } from './lib/useTaskFailureAlerts';
 import { cn } from '@/lib/utils';
-
-interface Tab {
-  id: string;
-  title: string;
-  type: 'query' | 'table' | 'browser' | 'diagram' | 'schema' | 'builder' | 'locks';
-  connectionId: string;
-  content?: string; // For query: sql; For table: tableName; For schema: tableName
-  data?: {columns: string[], rows: Record<string, unknown>[], error: string | null};
-  sortColumn?: string | null;
-  sortDirection?: 'ASC' | 'DESC' | null;
-  pageSize?: number;
-  page?: number;
-  totalRows?: number;
-}
 
 function App() {
   const { theme, setTheme } = useTheme();
   const activeQueryTabRef = React.useRef<QueryTabHandle>(null);
   const activeTableTabRef = React.useRef<ResultsTableHandle>(null);
-  const [tabs, setTabs] = useState<Tab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [connections, setConnections] = useState<ConnectionConfig[]>([]);
-  const [loadingConnections, setLoadingConnections] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
@@ -75,44 +64,31 @@ function App() {
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [helpTab, setHelpTab] = useState('shortcuts');
   const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
-  const [healthStatuses, setHealthStatuses] = useState<Record<string, 'online' | 'offline'>>({});
+  const [isMultiQueryOpen, setIsMultiQueryOpen] = useState(false);
+  useTaskFailureAlerts();
   const [editingConnection, setEditingConnection] = useState<ConnectionConfig | null>(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+  const { connections, loadingConnections } = useConnections(refreshTrigger);
+  const { healthStatuses, disconnect: markDisconnected, markConnected } = useConnectionHealth(refreshTrigger);
+  const {
+    tabs, activeTabId, setActiveTabId, activeTab,
+    handleOpenBuilder, handleOpenLocks, handleOpenQuery, handleOpenBrowser, handleOpenDiagram,
+    handleOpenSchema, handleSelectTable, openKey, loadTable, viewOf,
+    handleSort, handlePageSizeChange, handlePageChange, handleSqlChange, closeTab, closeTabsWhere, dbTypeOf,
+  } = useTabs(connections);
   const [isConfirmDeleteOpen, setIsConfirmDeleteOpen] = useState(false);
   const [connectionToDelete, setConnectionToDelete] = useState<string | null>(null);
   const [isConfirmDeleteAllOpen, setIsConfirmDeleteAllOpen] = useState(false);
   const [isConfirmDropOpen, setIsConfirmDropOpen] = useState(false);
   const [objectToDrop, setObjectToDrop] = useState<{connId: string, name: string, type: string} | null>(null);
 
-  const checkHealth = async () => {
-    try {
-        const health = await api.getConnectionsHealth();
-        setHealthStatuses(health);
-    } catch (e) {
-        console.error("Health check failed", e);
-    }
-  };
-
-
-  useEffect(() => {
-    setLoadingConnections(true);
-    api.getConnections().then(conns => {
-        setConnections(conns);
-        setLoadingConnections(false);
-    });
-    checkHealth();
-  }, [refreshTrigger]);
-
-  useEffect(() => {
-    const interval = setInterval(checkHealth, 30000); // Check every 30s
-    return () => clearInterval(interval);
-  }, []);
-
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Ignore if typing in an input or textarea
       const target = e.target as HTMLElement;
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
+      // View shortcuts work everywhere, including inside the editor's textarea.
+      const global = ['F8', 'F11', 'F12'].includes(e.key) || ((e.metaKey || e.ctrlKey) && e.key === 'k');
+      if (!global && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
           return;
       }
 
@@ -122,8 +98,8 @@ function App() {
         setIsCommandPaletteOpen(prev => !prev);
       }
       
-      // New Query (⌘Q)
-      if ((e.metaKey || e.ctrlKey) && e.key === 'q') {
+      // New Query (⌘T; macOS reserves ⌘Q for quitting the app, Ctrl+Q still works)
+      if ((e.metaKey || e.ctrlKey) && (e.key === 't' || e.key === 'q')) {
           e.preventDefault();
           if (selectedConnectionId) {
               handleOpenQuery(selectedConnectionId);
@@ -158,14 +134,6 @@ function App() {
           }
       }
 
-      // Execute Query (F5 or ⌘Enter)
-      if (e.key === 'F5' || ((e.metaKey || e.ctrlKey) && e.key === 'Enter')) {
-          if (activeTabId && tabs.find(t => t.id === activeTabId)?.type === 'query') {
-              e.preventDefault();
-              activeQueryTabRef.current?.executeQuery();
-          }
-      }
-
       if (e.key === 'F11') {
           e.preventDefault();
           if (!document.fullscreenElement) {
@@ -188,227 +156,39 @@ function App() {
           });
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedConnectionId, connections, activeTabId, tabs]);
+    // Capture phase: Monaco stops propagation of the keys it handles.
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [selectedConnectionId, connections, activeTabId, tabs, handleOpenQuery]);
 
-  const handleOpenBuilder = (connId: string) => {
-    const newTab: Tab = {
-        id: Math.random().toString(36).substring(7),
-        title: 'Query Builder',
-        type: 'builder',
-        connectionId: connId
+  // Editor shortcuts run in the capture phase and ignore the input guard above,
+  // because Monaco types into a textarea and swallows the keys it handles.
+  useEffect(() => {
+    const handleEditorKeys = (e: KeyboardEvent) => {
+      const type = tabs.find(t => t.id === activeTabId)?.type;
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+      let run: (() => void) | undefined;
+      if (type === 'query') {
+          const editor = activeQueryTabRef.current;
+          if (e.key === 'F5' || (mod && e.key === 'Enter')) run = () => editor?.executeQuery();
+          else if (mod && !e.shiftKey && key === 's') run = () => editor?.saveQuery();
+          else if (mod && e.shiftKey && key === 'f') run = () => editor?.formatSql();
+          else if (e.key === 'F9') run = () => editor?.focus();
+          else if (e.key === 'F10') run = () => editor?.focusResults();
+      } else if (type === 'table' && e.key === 'F10') {
+          run = () => activeTableTabRef.current?.focus();
+      }
+      if (run) {
+          e.preventDefault();
+          e.stopPropagation();
+          run();
+      }
     };
-    setTabs([...tabs, newTab]);
-    setActiveTabId(newTab.id);
-  };
+    window.addEventListener('keydown', handleEditorKeys, true);
+    return () => window.removeEventListener('keydown', handleEditorKeys, true);
+  }, [activeTabId, tabs]);
 
-  const handleOpenLocks = (connId: string) => {
-    const existing = tabs.find(t => t.type === 'locks' && t.connectionId === connId);
-    if (existing) {
-        setActiveTabId(existing.id);
-        return;
-    }
-    const newTab: Tab = {
-        id: Math.random().toString(36).substring(7),
-        title: 'Lock Visualizer',
-        type: 'locks',
-        connectionId: connId
-    };
-    setTabs([...tabs, newTab]);
-    setActiveTabId(newTab.id);
-  };
-
-  const handleOpenQuery = (connId: string, sql: string = 'SELECT * FROM ') => {
-    const newTab: Tab = {
-      id: Math.random().toString(36).substring(7),
-      title: 'Query',
-      type: 'query',
-      connectionId: connId,
-      content: sql
-    };
-    setTabs([...tabs, newTab]);
-    setActiveTabId(newTab.id);
-  };
-
-  const handleOpenBrowser = async (connId: string) => {
-    const existing = tabs.find(t => t.type === 'browser' && t.connectionId === connId);
-    if (existing) {
-        setActiveTabId(existing.id);
-        return;
-    }
-
-    try {
-        const conns = await api.getConnections();
-        const conn = conns.find(c => c.id === connId);
-        const newTab: Tab = {
-            id: Math.random().toString(36).substring(7),
-            title: conn?.name || 'Object Browser',
-            type: 'browser',
-            connectionId: connId
-        };
-        setTabs([...tabs, newTab]);
-        setActiveTabId(newTab.id);
-    } catch {
-        toast.error("Error opening Object Browser");
-    }
-  };
-
-  const handleOpenDiagram = (connId: string) => {
-    const existing = tabs.find(t => t.type === 'diagram' && t.connectionId === connId);
-    if (existing) {
-        setActiveTabId(existing.id);
-        return;
-    }
-
-    const conn = connections.find(c => c.id === connId);
-    const newTab: Tab = {
-        id: Math.random().toString(36).substring(7),
-        title: `ER Diagram: ${conn?.name || 'Unknown'} `,
-        type: 'diagram',
-        connectionId: connId
-    };
-    setTabs([...tabs, newTab]);
-    setActiveTabId(newTab.id);
-  };
-
-  const handleOpenSchema = (connId: string, tableName: string) => {
-    const existing = tabs.find(t => t.type === 'schema' && t.connectionId === connId && t.content === tableName);
-    if (existing) {
-        setActiveTabId(existing.id);
-        return;
-    }
-
-    const newTab: Tab = {
-        id: Math.random().toString(36).substring(7),
-        title: `Design: ${tableName}`,
-        type: 'schema',
-        connectionId: connId,
-        content: tableName
-    };
-    setTabs([...tabs, newTab]);
-    setActiveTabId(newTab.id);
-  };
-
-  const handleSelectTable = async (connId: string, tableName: string) => {
-    const conn = connections.find(c => c.id === connId);
-    let query = "";
-    
-    if (conn?.type === 'redis') {
-        query = tableName; // e.g. "DB0"
-    } else if (conn?.type === 'mongodb') {
-        query = tableName;
-    } else {
-        const maxRows = localStorage.getItem('max_rows') || '100';
-        query = `SELECT * FROM ${tableName} LIMIT ${maxRows}`;
-    }
-    
-    const tabId = Math.random().toString(36).substring(7);
-    const initialPageSize = 10;
-    const newTab: Tab = {
-      id: tabId,
-      title: tableName,
-      type: 'table',
-      connectionId: connId,
-      content: tableName,
-      data: { columns: [], rows: [], error: null },
-      pageSize: initialPageSize,
-      page: 1,
-      totalRows: 0
-    };
-    
-    setTabs(prev => [...prev, newTab]);
-    setActiveTabId(tabId);
-
-    try {
-        const res = await api.runQuery(connId, query.replace(`LIMIT ${localStorage.getItem('max_rows') || '100'}`, `LIMIT ${initialPageSize}`));
-        setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: res } : t));
-        
-        // Fetch total count for SQL DBs
-        if (conn?.type !== 'redis' && conn?.type !== 'mongodb') {
-            const countRes = await api.runQuery(connId, `SELECT COUNT(*) as total FROM ${tableName}`);
-            if (countRes.rows && countRes.rows.length > 0) {
-                const total = Number(countRes.rows[0].total);
-                setTabs(prev => prev.map(t => t.id === tabId ? { ...t, totalRows: total } : t));
-            }
-        }
-    } catch (e: any) {
-        setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: { columns: [], rows: [], error: e.message } } : t));
-    }
-  };
-
-  const handleSort = async (tabId: string, column: string, direction: 'ASC' | 'DESC' | null) => {
-    const tab = tabs.find(t => t.id === tabId);
-    if (!tab || tab.type !== 'table') return;
-
-    setTabs(prev => prev.map(t => t.id === tabId ? { ...t, sortColumn: column, sortDirection: direction } : t));
-
-    const conn = connections.find(c => c.id === tab.connectionId);
-    let query = "";
-    
-    if (conn?.type === 'redis' || conn?.type === 'mongodb') {
-        // We don't support custom sort query for these via ResultsTable yet
-        return;
-    } else {
-        const pageSize = tab.pageSize || 10;
-        const orderClause = direction ? ` ORDER BY ${column} ${direction}` : "";
-        query = `SELECT * FROM ${tab.content}${orderClause} LIMIT ${pageSize}`;
-    }
-
-    try {
-        const res = await api.runQuery(tab.connectionId, query);
-        setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: res } : t));
-    } catch (e: any) {
-        toast.error(`Sorting failed: ${e.message}`);
-    }
-  };
-
-  const handlePageSizeChange = (tabId: string, size: number) => {
-    setTabs(prev => prev.map(t => t.id === tabId ? { ...t, pageSize: size, page: 1 } : t));
-  };
-
-  const handlePageChange = async (tabId: string, page: number) => {
-    const tab = tabs.find(t => t.id === tabId);
-    if (!tab || tab.type !== 'table') return;
-
-    setTabs(prev => prev.map(t => t.id === tabId ? { ...t, page } : t));
-
-    const conn = connections.find(c => c.id === tab.connectionId);
-    let query = "";
-    
-    if (conn?.type === 'redis' || conn?.type === 'mongodb') {
-        return;
-    } else {
-        const pageSize = tab.pageSize || 10;
-        const offset = (page - 1) * pageSize;
-        const orderClause = tab.sortDirection ? ` ORDER BY ${tab.sortColumn} ${tab.sortDirection}` : "";
-        query = `SELECT * FROM ${tab.content}${orderClause} LIMIT ${pageSize} OFFSET ${offset}`;
-    }
-
-    try {
-        const res = await api.runQuery(tab.connectionId, query);
-        setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: res } : t));
-    } catch (e: any) {
-        toast.error(`Page navigation failed: ${e.message}`);
-    }
-  };
-
-  const handleSqlChange = (tabId: string, sql: string) => {
-    setTabs(prev => prev.map(t => t.id === tabId ? { ...t, content: sql } : t));
-  };
-
-  const closeTab = (id: string, e?: React.MouseEvent | { stopPropagation: () => void }) => {
-    e?.stopPropagation();
-    const newTabs = tabs.filter(t => t.id !== id);
-    setTabs(newTabs);
-    if (activeTabId === id && newTabs.length > 0) {
-      setActiveTabId(newTabs[newTabs.length - 1].id);
-    } else if (newTabs.length === 0) {
-      setActiveTabId(null);
-    }
-  };
-
-  const activeTab = tabs.find(t => t.id === activeTabId);
   const effectiveConnectionId = activeTab?.connectionId || selectedConnectionId;
   const isConnected = effectiveConnectionId ? healthStatuses[effectiveConnectionId] === 'online' : false;
 
@@ -417,7 +197,7 @@ function App() {
       try {
           await api.deleteConnection(connectionToDelete);
           setRefreshTrigger(prev => prev + 1);
-          setTabs(tabs.filter(t => t.connectionId !== connectionToDelete));
+          closeTabsWhere(t => t.connectionId === connectionToDelete);
           if (selectedConnectionId === connectionToDelete) setSelectedConnectionId(null);
           toast.success("Connection deleted successfully");
       } catch {
@@ -431,7 +211,7 @@ function App() {
       try {
           await api.deleteAllConnections();
           setRefreshTrigger(prev => prev + 1);
-          setTabs([]);
+          closeTabsWhere(() => true);
           setSelectedConnectionId(null);
           toast.success("All connections removed");
       } catch {
@@ -448,12 +228,159 @@ function App() {
           toast.success(`${objectToDrop.type} dropped successfully`);
           setRefreshTrigger(prev => prev + 1);
           // Close any tabs related to this table
-          setTabs(tabs.filter(t => !(t.connectionId === objectToDrop.connId && t.content === objectToDrop.name)));
-      } catch (e: any) {
-          toast.error(`Error dropping ${objectToDrop.type}: ${e.response?.data?.detail || e.message}`);
+          closeTabsWhere(t => t.connectionId === objectToDrop.connId && t.content === objectToDrop.name);
+      } catch (e) {
+          toast.error(`Error dropping ${objectToDrop.type}: ${errorMessage(e)}`);
       } finally {
           setObjectToDrop(null);
       }
+  };
+
+  const disconnect = (connId: string) => {
+    markDisconnected(connId);
+    toast.info("Disconnected");
+  };
+
+  const connect = async (connId: string, verb: 'Connected' | 'Reconnected' = 'Connected') => {
+    const conn = connections.find(c => c.id === connId);
+    if (!conn) return;
+    try {
+      const res = await api.testConnection(conn);
+      if (res.success) {
+        markConnected(connId);
+        toast.success(`${verb} to ${conn.name}`);
+        setRefreshTrigger(prev => prev + 1);
+      } else {
+        toast.error(`Failed to connect to ${conn.name}: ${res.message}`);
+      }
+    } catch (e) {
+      toast.error(`Error connecting: ${errorMessage(e)}`);
+    }
+  };
+
+  const handleAction = async (action: string) => {
+      if (action === 'new_query' && effectiveConnectionId) {
+          handleOpenQuery(effectiveConnectionId);
+      }
+      if (action === 'new_connection') {
+          setEditingConnection(null);
+          setIsModalOpen(true);
+      }
+      if (action === 'open_settings') setIsSettingsOpen(true);
+      if (action === 'open_docs') { setHelpTab('docs'); setIsHelpOpen(true); }
+      if (action === 'open_shortcuts') { setHelpTab('shortcuts'); setIsHelpOpen(true); }
+      if (action === 'open_about') { setHelpTab('about'); setIsHelpOpen(true); }
+      
+      if (action === 'test_connection' && (selectedConnectionId || activeTab?.connectionId)) {
+          const connId = activeTab?.connectionId || selectedConnectionId;
+          try {
+              const conns = await api.getConnections();
+              const conn = conns.find(c => c.id === connId);
+              if (conn) {
+                  const res = await api.testConnection(conn);
+                  toast.info(`${conn.name}: ${res.message}`);
+              }
+          } catch {
+              toast.error("Error testing connection");
+          }
+      }
+      if ((action === 'edit_connection' || action === 'connection_properties') && (selectedConnectionId || activeTab?.connectionId)) {
+          const connId = activeTab?.connectionId || selectedConnectionId;
+          try {
+              const conns = await api.getConnections();
+              const conn = conns.find(c => c.id === connId);
+              if (conn) {
+                  setEditingConnection(conn);
+                  setIsModalOpen(true);
+              }
+          } catch {
+              toast.error("Error loading connection data");
+          }
+      }
+      if (action === 'duplicate_connection' && (selectedConnectionId || activeTab?.connectionId)) {
+          const connId = activeTab?.connectionId || selectedConnectionId;
+          try {
+              const conns = await api.getConnections();
+              const conn = conns.find(c => c.id === connId);
+              if (conn) {
+                  const cloned = { ...conn, id: undefined, name: `${conn.name} (Copy)` };
+                  setEditingConnection(cloned);
+                  setIsModalOpen(true);
+              }
+          } catch {
+              toast.error("Error duplicating connection");
+          }
+      }
+      if (action === 'delete_connection' && (selectedConnectionId || activeTab?.connectionId)) {
+          const connId = activeTab?.connectionId || selectedConnectionId;
+          setConnectionToDelete(connId || null);
+          setIsConfirmDeleteOpen(true);
+      }
+      if (action === 'delete_all_connections') {
+          setIsConfirmDeleteAllOpen(true);
+      }
+      if (['refresh_metadata'].includes(action) && (selectedConnectionId || activeTab?.connectionId)) {
+          setRefreshTrigger(prev => prev + 1);
+      }
+
+      if (action === 'connect' && effectiveConnectionId) await connect(effectiveConnectionId);
+      if (action === 'reconnect' && effectiveConnectionId) await connect(effectiveConnectionId, 'Reconnected');
+
+      if (action === 'disconnect' && effectiveConnectionId) disconnect(effectiveConnectionId);
+
+      if (action === 'toggle_sidebar') setIsSidebarVisible(prev => !prev);
+      if (action === 'toggle_focus') {
+          setIsFocusMode(prev => {
+              const next = !prev;
+              if (next) setIsSidebarVisible(false);
+              else setIsSidebarVisible(true);
+              return next;
+          });
+      }
+      if (action === 'open_browser' && (selectedConnectionId || activeTab?.connectionId)) {
+          handleOpenBrowser(activeTab?.connectionId || selectedConnectionId!);
+      }
+      if (action === 'toggle_theme') setTheme(theme === 'dark' ? 'light' : 'dark');
+      if (action === 'toggle_fullscreen') {
+          if (!document.fullscreenElement) {
+              document.documentElement.requestFullscreen();
+          } else if (document.exitFullscreen) {
+              document.exitFullscreen();
+          }
+      }
+
+      if (action === 'format_sql' && activeTab?.type === 'query') activeQueryTabRef.current?.formatSql();
+      if (action === 'save_query' && activeTab?.type === 'query') activeQueryTabRef.current?.saveQuery();
+      if (action === 'undo' && activeTab?.type === 'query') activeQueryTabRef.current?.undo();
+      if (action === 'redo' && activeTab?.type === 'query') activeQueryTabRef.current?.redo();
+      if (action === 'focus_editor' && activeTab?.type === 'query') activeQueryTabRef.current?.focus();
+      if (action === 'focus_results') {
+          if (activeTab?.type === 'query') activeQueryTabRef.current?.focusResults();
+          else if (activeTab?.type === 'table') activeTableTabRef.current?.focus();
+      }
+
+      if (action === 'ai_copilot') {
+          if (activeTab) {
+              activeQueryTabRef.current?.toggleAi(true);
+          } else {
+              setIsSettingsOpen(true);
+          }
+      }
+
+      if (action === 'data_transfer') { setSyncMode('transfer'); setIsSyncOpen(true); }
+      if (action === 'data_sync') { setSyncMode('data'); setIsSyncOpen(true); }
+      if (action === 'struct_sync') { setSyncMode('structure'); setIsSyncOpen(true); }
+      if (action === 'federated_query') setIsFederatedQueryOpen(true);
+      if (action === 'multi_query') setIsMultiQueryOpen(true);
+
+      if (action === 'backup') { setBackupMode('backup'); setIsBackupOpen(true); }
+      if (action === 'restore') { setBackupMode('restore'); setIsBackupOpen(true); }
+      if (action === 'run_script') { setBackupMode('execute'); setIsBackupOpen(true); }
+      if (action === 'open_dictionary') setIsDictionaryOpen(true);
+      if (action === 'monitor') setIsMonitorOpen(true);
+      if (action === 'automation') setIsAutomationOpen(true);
+      if (action === 'open_briefing') setIsBriefingOpen(true);
+      if (action === 'refresh') setRefreshTrigger(prev => prev + 1);
   };
 
   return (
@@ -465,163 +392,7 @@ function App() {
             hasSelectedConnection={!!effectiveConnectionId}
             hasConnections={connections.length > 0}
             isConnected={isConnected}
-            onAction={async (action) => {
-              if (action === 'new_query' && effectiveConnectionId) {
-                  handleOpenQuery(effectiveConnectionId);
-              }
-              if (action === 'new_connection') {
-                  setEditingConnection(null);
-                  setIsModalOpen(true);
-              }
-              if (action === 'open_settings') setIsSettingsOpen(true);
-              if (action === 'open_docs') { setHelpTab('docs'); setIsHelpOpen(true); }
-              if (action === 'open_shortcuts') { setHelpTab('shortcuts'); setIsHelpOpen(true); }
-              if (action === 'open_about') { setHelpTab('about'); setIsHelpOpen(true); }
-              
-              if (action === 'test_connection' && (selectedConnectionId || activeTab?.connectionId)) {
-                  const connId = activeTab?.connectionId || selectedConnectionId;
-                  try {
-                      const conns = await api.getConnections();
-                      const conn = conns.find(c => c.id === connId);
-                      if (conn) {
-                          const res = await api.testConnection(conn);
-                          toast.info(`${conn.name}: ${res.message}`);
-                      }
-                  } catch {
-                      toast.error("Error testing connection");
-                  }
-              }
-              if ((action === 'edit_connection' || action === 'connection_properties') && (selectedConnectionId || activeTab?.connectionId)) {
-                  const connId = activeTab?.connectionId || selectedConnectionId;
-                  try {
-                      const conns = await api.getConnections();
-                      const conn = conns.find(c => c.id === connId);
-                      if (conn) {
-                          setEditingConnection(conn);
-                          setIsModalOpen(true);
-                      }
-                  } catch {
-                      toast.error("Error loading connection data");
-                  }
-              }
-              if (action === 'duplicate_connection' && (selectedConnectionId || activeTab?.connectionId)) {
-                  const connId = activeTab?.connectionId || selectedConnectionId;
-                  try {
-                      const conns = await api.getConnections();
-                      const conn = conns.find(c => c.id === connId);
-                      if (conn) {
-                          const cloned = { ...conn, id: undefined, name: `${conn.name} (Copy)` };
-                          setEditingConnection(cloned);
-                          setIsModalOpen(true);
-                      }
-                  } catch {
-                      toast.error("Error duplicating connection");
-                  }
-              }
-              if (action === 'delete_connection' && (selectedConnectionId || activeTab?.connectionId)) {
-                  const connId = activeTab?.connectionId || selectedConnectionId;
-                  setConnectionToDelete(connId || null);
-                  setIsConfirmDeleteOpen(true);
-              }
-              if (action === 'delete_all_connections') {
-                  setIsConfirmDeleteAllOpen(true);
-              }
-              if (['refresh_metadata'].includes(action) && (selectedConnectionId || activeTab?.connectionId)) {
-                  setRefreshTrigger(prev => prev + 1);
-              }
-
-              if (action === 'connect' && effectiveConnectionId) {
-                const conn = connections.find(c => c.id === effectiveConnectionId);
-                if (conn) {
-                    try {
-                        const res = await api.testConnection(conn);
-                        if (res.success) {
-                            toast.success(`Connected to ${conn.name}`);
-                            setRefreshTrigger(prev => prev + 1);
-                        } else {
-                            toast.error(`Failed to connect to ${conn.name}: ${res.message}`);
-                        }
-                    } catch (e: any) {
-                        toast.error(`Error connecting: ${e.message}`);
-                    }
-                }
-              }
-
-              if (action === 'reconnect' && effectiveConnectionId) {
-                const conn = connections.find(c => c.id === effectiveConnectionId);
-                if (conn) {
-                    try {
-                        const res = await api.testConnection(conn);
-                        if (res.success) {
-                            toast.success(`Reconnected to ${conn.name}`);
-                            setRefreshTrigger(prev => prev + 1);
-                        } else {
-                            toast.error(`Failed to reconnect to ${conn.name}: ${res.message}`);
-                        }
-                    } catch (e: any) {
-                        toast.error(`Error reconnecting: ${e.message}`);
-                    }
-                }
-              }
-
-              if (action === 'disconnect' && effectiveConnectionId) {
-                setHealthStatuses(prev => ({ ...prev, [effectiveConnectionId]: 'offline' }));
-                toast.info("Disconnected");
-              }
-
-              if (action === 'toggle_sidebar') setIsSidebarVisible(prev => !prev);
-              if (action === 'toggle_focus') {
-                  setIsFocusMode(prev => {
-                      const next = !prev;
-                      if (next) setIsSidebarVisible(false);
-                      else setIsSidebarVisible(true);
-                      return next;
-                  });
-              }
-              if (action === 'open_browser' && (selectedConnectionId || activeTab?.connectionId)) {
-                  handleOpenBrowser(activeTab?.connectionId || selectedConnectionId!);
-              }
-              if (action === 'toggle_theme') setTheme(theme === 'dark' ? 'light' : 'dark');
-              if (action === 'toggle_fullscreen') {
-                  if (!document.fullscreenElement) {
-                      document.documentElement.requestFullscreen();
-                  } else if (document.exitFullscreen) {
-                      document.exitFullscreen();
-                  }
-              }
-
-              if (action === 'format_sql' && activeTab?.type === 'query') activeQueryTabRef.current?.formatSql();
-              if (action === 'save_query' && activeTab?.type === 'query') activeQueryTabRef.current?.saveQuery();
-              if (action === 'undo' && activeTab?.type === 'query') activeQueryTabRef.current?.undo();
-              if (action === 'redo' && activeTab?.type === 'query') activeQueryTabRef.current?.redo();
-              if (action === 'focus_editor' && activeTab?.type === 'query') activeQueryTabRef.current?.focus();
-              if (action === 'focus_results') {
-                  if (activeTab?.type === 'query') activeQueryTabRef.current?.focusResults();
-                  else if (activeTab?.type === 'table') activeTableTabRef.current?.focus();
-              }
-
-              if (action === 'ai_copilot') {
-                  if (activeTab) {
-                      activeQueryTabRef.current?.toggleAi(true);
-                  } else {
-                      setIsSettingsOpen(true);
-                  }
-              }
-
-              if (action === 'data_transfer') { setSyncMode('transfer'); setIsSyncOpen(true); }
-              if (action === 'data_sync') { setSyncMode('data'); setIsSyncOpen(true); }
-              if (action === 'struct_sync') { setSyncMode('structure'); setIsSyncOpen(true); }
-              if (action === 'federated_query') setIsFederatedQueryOpen(true);
-
-              if (action === 'backup') { setBackupMode('backup'); setIsBackupOpen(true); }
-              if (action === 'restore') { setBackupMode('restore'); setIsBackupOpen(true); }
-              if (action === 'run_script') { setBackupMode('execute'); setIsBackupOpen(true); }
-              if (action === 'open_dictionary') setIsDictionaryOpen(true);
-              if (action === 'monitor') setIsMonitorOpen(true);
-              if (action === 'automation') setIsAutomationOpen(true);
-              if (action === 'open_briefing') setIsBriefingOpen(true);
-              if (action === 'refresh') setRefreshTrigger(prev => prev + 1);
-          }} 
+            onAction={handleAction}
         />
       )}
       <div className="flex-1 flex overflow-hidden">
@@ -642,26 +413,8 @@ function App() {
             onNewConnection={() => setIsModalOpen(true)}
             onEditConnection={(conn) => { setEditingConnection(conn); setIsModalOpen(true); }}
             onDeleteConnection={(id) => { setConnectionToDelete(id); setIsConfirmDeleteOpen(true); }}
-            onConnect={async (id) => {
-                const conn = connections.find(c => c.id === id);
-                if (conn) {
-                    try {
-                        const res = await api.testConnection(conn);
-                        if (res.success) {
-                            toast.success(`Connected to ${conn.name}`);
-                            setRefreshTrigger(prev => prev + 1);
-                        } else {
-                            toast.error(`Failed to connect to ${conn.name}: ${res.message}`);
-                        }
-                    } catch (e: any) {
-                        toast.error(`Error connecting: ${e.message}`);
-                    }
-                }
-            }}
-            onDisconnect={(_id) => {
-                toast.info("Disconnected");
-                setRefreshTrigger(prev => prev + 1);
-            }}
+            onConnect={(id) => connect(id)}
+            onDisconnect={disconnect}
             onExportTable={(connId, tableName) => { setExportTarget({connId, tableName}); setIsExportOpen(true); }}
             onImportTable={(connId, tableName) => { setImportTarget({connId, tableName}); setIsImportOpen(true); }}
             onHydrateTable={(connId, tableName) => { setHydrateTarget({connId, tableName}); setIsHydrateOpen(true); }}
@@ -714,6 +467,7 @@ function App() {
                     connectionId={activeTab.connectionId}
                     dbType={connections.find(c => c.id === activeTab.connectionId)?.type}
                     initialSql={activeTab.content}
+                    initialParameters={activeTab.parameters}
                     onSqlChange={(sql) => handleSqlChange(activeTab.id, sql)}
                   />
                 )}
@@ -724,7 +478,7 @@ function App() {
                     data={activeTab.data || {columns: [], rows: [], error: null}} 
                     connectionId={activeTab.connectionId}
                     dbType={connections.find(c => c.id === activeTab.connectionId)?.type}
-                    tableName={activeTab.content}
+                    tableName={isSqlDb(dbTypeOf(activeTab.connectionId)) ? activeTab.content : undefined}
                     sortColumn={activeTab.sortColumn}
                     sortDirection={activeTab.sortDirection}
                     pageSize={activeTab.pageSize}
@@ -733,39 +487,8 @@ function App() {
                     onSort={(col, dir) => handleSort(activeTab.id, col, dir)}
                     onPageSizeChange={(size) => handlePageSizeChange(activeTab.id, size)}
                     onPageChange={(page) => handlePageChange(activeTab.id, page)}
-                    onRefresh={async () => {
-                        const conn = connections.find(c => c.id === activeTab.connectionId);
-                        let q = "";
-                        if (conn?.type === 'redis') q = activeTab.content!;
-                        else if (conn?.type === 'mongodb') q = activeTab.content!;
-                        else {
-                            const pageSize = activeTab.pageSize || 10;
-                            const offset = ((activeTab.page || 1) - 1) * pageSize;
-                            const orderClause = activeTab.sortDirection ? ` ORDER BY ${activeTab.sortColumn} ${activeTab.sortDirection}` : "";
-                            q = `SELECT * FROM ${activeTab.content}${orderClause} LIMIT ${pageSize} OFFSET ${offset}`;
-                        }
-                        const res = await api.runQuery(activeTab.connectionId, q);
-                        setTabs(prev => prev.map(t => t.id === activeTab.id ? { ...t, data: res } : t));
-                    }}
-                    onSelectKey={async (key) => {
-                        const tabId = Math.random().toString(36).substring(7);
-                        const newTab: Tab = {
-                          id: tabId,
-                          title: key,
-                          type: 'table',
-                          connectionId: activeTab.connectionId,
-                          content: key,
-                          data: { columns: [], rows: [], error: null }
-                        };
-                        setTabs(prev => [...prev, newTab]);
-                        setActiveTabId(tabId);
-                        try {
-                            const res = await api.runQuery(activeTab.connectionId, key);
-                            setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: res } : t));
-                        } catch (e: any) {
-                            setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: { columns: [], rows: [], error: e.message } } : t));
-                        }
-                    }}
+                    onRefresh={() => loadTable(activeTab.id, activeTab.connectionId, activeTab.content!, viewOf(activeTab))}
+                    onSelectKey={(key) => openKey(activeTab.connectionId, key)}
                   />
                 )}
                 {activeTab.type === 'browser' && (
@@ -793,6 +516,7 @@ function App() {
                   <QueryBuilder
                     key={activeTab.id}
                     connectionId={activeTab.connectionId}
+                    dbType={dbTypeOf(activeTab.connectionId)}
                     onRunQuery={(sql) => handleOpenQuery(activeTab.connectionId, sql)}
                   />
                 )}
@@ -831,17 +555,13 @@ function App() {
       <SettingsDialog 
         open={isSettingsOpen} 
         onOpenChange={setIsSettingsOpen} 
+        onConnectionsImported={() => setRefreshTrigger(prev => prev + 1)}
       />
 
       <CommandPalette 
         open={isCommandPaletteOpen} 
         onOpenChange={setIsCommandPaletteOpen}
-        onAction={(action) => {
-            if (action === 'new_query' && activeTab) handleOpenQuery(activeTab.connectionId);
-            if (action === 'new_connection') setIsModalOpen(true);
-            if (action === 'open_settings') setIsSettingsOpen(true);
-            if (action === 'refresh') setRefreshTrigger(prev => prev + 1);
-        }}
+        onAction={handleAction}
       />
 
       <HelpDialog 
@@ -861,6 +581,12 @@ function App() {
         onOpenChange={setIsFederatedQueryOpen}
       />
 
+      <MultiQueryDialog
+        open={isMultiQueryOpen}
+        onOpenChange={setIsMultiQueryOpen}
+        connections={connections}
+      />
+
       <BackupWizard 
         open={isBackupOpen} 
         onOpenChange={setIsBackupOpen} 
@@ -871,6 +597,7 @@ function App() {
         open={isDictionaryOpen}
         onOpenChange={setIsDictionaryOpen}
         connectionId={effectiveConnectionId}
+        connectionName={connections.find(c => c.id === effectiveConnectionId)?.name}
       />
 
       <ExportWizard 

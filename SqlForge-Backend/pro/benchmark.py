@@ -2,11 +2,20 @@ import time
 import statistics
 import concurrent.futures
 from sqlalchemy import text
-from database import get_engine
+from database import get_engine, read_only_block, is_mutating_sql, READ_ONLY_ERROR
 from models import ConnectionConfig
 from typing import List, Dict, Any
 
 def run_benchmark(config: ConnectionConfig, sql: str, concurrency: int = 5, duration: int = 10) -> Dict[str, Any]:
+    if read_only_block(config) and is_mutating_sql(sql, config.type):
+        return {
+            "concurrency": concurrency, "duration_sec": 0, "total_requests": 0,
+            "successful_requests": 0, "errors": 0, "throughput_rps": 0,
+            "avg_latency_ms": 0, "min_latency_ms": 0, "max_latency_ms": 0,
+            "p95_latency_ms": 0, "p99_latency_ms": 0, "latency_samples": [],
+            "error": READ_ONLY_ERROR,
+        }
+
     # Optimize pool size for concurrency
     engine_args = {}
     if config.type != 'sqlite':
@@ -30,13 +39,19 @@ def run_benchmark(config: ConnectionConfig, sql: str, concurrency: int = 5, dura
                 try:
                     conn.execute(text(sql))
                     latencies.append((time.time() - req_start) * 1000)
-                except:
+                except Exception:
                     errors += 1
+                    conn.rollback()  # PostgreSQL aborts the transaction on error
                 total_requests += 1
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
-        futures = [executor.submit(worker) for _ in range(concurrency)]
-        concurrent.futures.wait(futures)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
+            futures = [executor.submit(worker) for _ in range(concurrency)]
+            concurrent.futures.wait(futures)
+    finally:
+        # Only dedicated engines; the sqlite one is the shared cached engine
+        if engine_args:
+            engine.dispose()
 
     actual_duration = max(time.time() - start_time, 0.001)
     

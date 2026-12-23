@@ -1,3 +1,4 @@
+import { errorMessage } from '@/lib/errors';
 import { useState, useEffect, useCallback } from 'react';
 import { api, type ColumnInfo } from '../api';
 import { Button } from '@/components/ui/button';
@@ -47,8 +48,8 @@ export function SchemaEditor({ connectionId, tableName }: SchemaEditorProps) {
             } else {
                 setError(`Table ${tableName} not found.`);
             }
-        } catch (e: any) {
-            setError(e.message || 'Failed to load schema');
+        } catch (e) {
+            setError(errorMessage(e) || 'Failed to load schema');
         } finally {
             setLoading(false);
         }
@@ -80,8 +81,8 @@ export function SchemaEditor({ connectionId, tableName }: SchemaEditorProps) {
             setNewColType('TEXT');
             setNewColDefault('');
             fetchSchema();
-        } catch (e: any) {
-            toast.error(`Error adding column: ${e.response?.data?.detail || e.message}`);
+        } catch (e) {
+            toast.error(`Error adding column: ${errorMessage(e)}`);
         } finally {
             setAdding(false);
         }
@@ -120,8 +121,8 @@ export function SchemaEditor({ connectionId, tableName }: SchemaEditorProps) {
             setEditingCol(null);
             setEditColData(null);
             fetchSchema();
-        } catch (e: any) {
-            toast.error(`Error updating column: ${e.response?.data?.detail || e.message}`);
+        } catch (e) {
+            toast.error(`Error updating column: ${errorMessage(e)}`);
         }
     };
 
@@ -137,8 +138,8 @@ export function SchemaEditor({ connectionId, tableName }: SchemaEditorProps) {
             toast.success("Column dropped successfully");
             setColToDelete(null);
             fetchSchema();
-        } catch (e: any) {
-            toast.error(`Error dropping column: ${e.response?.data?.detail || e.message}`);
+        } catch (e) {
+            toast.error(`Error dropping column: ${errorMessage(e)}`);
         }
     };
 

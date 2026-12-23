@@ -1,3 +1,4 @@
+import { errorMessage } from '@/lib/errors';
 import { useState, useEffect, useRef } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -59,9 +60,9 @@ export default function ImportWizard({ open, onOpenChange, connectionId, tableNa
             setProgress(100);
             setStatus('Import completed successfully!');
             toast.success(`Imported data into ${tableName}`);
-        } catch (e: any) {
+        } catch (e) {
             setStatus('Import failed.');
-            toast.error(`Import Error: ${e.response?.data?.detail || e.message}`);
+            toast.error(`Import Error: ${errorMessage(e)}`);
         } finally {
             setImporting(false);
         }
@@ -151,7 +152,7 @@ export default function ImportWizard({ open, onOpenChange, connectionId, tableNa
                                                 "p-3 rounded-xl border cursor-pointer transition-all flex items-center gap-3",
                                                 format === f.id ? "border-primary bg-primary/5 ring-1 ring-primary shadow-sm" : "hover:bg-muted/10"
                                             )}
-                                            onClick={() => setFormat(f.id as any)}
+                                            onClick={() => setFormat(f.id as typeof format)}
                                         >
                                             <f.icon size={18} className={f.color} />
                                             <span className="font-bold text-xs">{f.name}</span>

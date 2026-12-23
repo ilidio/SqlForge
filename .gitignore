@@ -28,6 +28,7 @@ frontend/dist/
 
 # Databases
 SqlForge-Backend/*.db
+sqlforge_metadata.db
 backend/*.db
 *.db-journal
 

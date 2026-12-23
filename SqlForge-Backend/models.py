@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 
 class SSHConfig(BaseModel):
     enabled: bool = False
@@ -8,6 +8,15 @@ class SSHConfig(BaseModel):
     username: str
     password: Optional[str] = None
     private_key_path: Optional[str] = None
+
+class SSLConfig(BaseModel):
+    enabled: bool = False
+    # 'require' encrypts only; 'verify-ca' also checks the certificate chain;
+    # 'verify-full' additionally checks the server host name.
+    mode: Literal['require', 'verify-ca', 'verify-full'] = 'require'
+    ca_path: Optional[str] = None
+    cert_path: Optional[str] = None
+    key_path: Optional[str] = None
 
 class ConnectionConfig(BaseModel):
     id: Optional[str] = None
@@ -20,6 +29,7 @@ class ConnectionConfig(BaseModel):
     database: Optional[str] = None
     filepath: Optional[str] = None # For SQLite
     ssh: Optional[SSHConfig] = None
+    ssl: Optional[SSLConfig] = None
     environment: Optional[str] = None  # e.g. 'development', 'staging', 'production' - UI hint only
     read_only: bool = False  # when true, the backend rejects mutating statements on this connection
 
@@ -30,6 +40,29 @@ class QueryRequest(BaseModel):
     max_rows: Optional[int] = None  # caps the result set; server default applies if omitted
     query_id: Optional[str] = None  # client-generated id, lets /query/cancel abort this run
     timeout_seconds: Optional[float] = None  # overrides the server default statement timeout
+    params: Optional[Dict[str, Any]] = None  # bound to :name placeholders (SQL engines only)
+
+class MultiQueryRequest(BaseModel):
+    connection_ids: List[str]
+    sql: str
+    max_rows: Optional[int] = None
+
+class QueryParameter(BaseModel):
+    name: str
+    default: Optional[Any] = None
+
+class FavoriteRequest(BaseModel):
+    id: Optional[str] = None  # set to overwrite an existing favorite
+    type: str = 'query'
+    name: str
+    connection_id: Optional[str] = None
+    target: Optional[str] = None  # table name or SQL text, depending on type
+    sql: Optional[str] = None  # alias for target
+    parameters: Optional[List[QueryParameter]] = None
+
+class ConnectionImport(BaseModel):
+    version: int = 1
+    connections: List[ConnectionConfig]
 
 class CancelQueryRequest(BaseModel):
     query_id: str

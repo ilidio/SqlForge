@@ -1,3 +1,4 @@
+import { errorMessage } from '@/lib/errors';
 import { useState, useEffect } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -63,9 +64,9 @@ export default function ExportWizard({ open, onOpenChange, connectionId, tableNa
             setProgress(100);
             setStatus('Export stream started!');
             toast.success("Export started. Check your browser downloads.");
-        } catch (e: any) {
+        } catch (e) {
             setStatus('Export failed.');
-            toast.error(`Export Error: ${e.message}`);
+            toast.error(`Export Error: ${errorMessage(e)}`);
         } finally {
             setExporting(false);
         }
@@ -100,7 +101,7 @@ export default function ExportWizard({ open, onOpenChange, connectionId, tableNa
                                 {formats.map(f => (
                                     <button 
                                         key={f.id}
-                                        onClick={() => setFormat(f.id as any)}
+                                        onClick={() => setFormat(f.id as typeof format)}
                                         className={cn(
                                             "flex items-center justify-between p-4 rounded-xl border transition-all text-left",
                                             format === f.id ? "border-primary bg-primary/5 ring-1 ring-primary shadow-sm" : "hover:border-primary/50 hover:bg-muted/5"

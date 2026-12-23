@@ -1,3 +1,4 @@
+import { errorMessage } from '@/lib/errors';
 import { useState, useEffect } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -56,9 +57,9 @@ export default function HydrateWizard({ open, onOpenChange, connectionId, tableN
             } else {
                 throw new Error("Hydration failed");
             }
-        } catch (e: any) {
+        } catch (e) {
             setStatus('Hydration failed.');
-            const msg = e.response?.data?.detail || e.message;
+            const msg = errorMessage(e);
             toast.error(`Error: ${msg}`);
             setStep(2); // Go back to allow retry
         } finally {

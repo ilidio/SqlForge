@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { toast } from 'sonner';
 import { api, type ScheduledTask, type TaskHistory, type ConnectionConfig } from '../api';
 import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogTrigger, DialogFooter } from './ui/dialog';
@@ -50,12 +51,6 @@ export function AutomationDashboard({ open, onOpenChange }: AutomationDashboardP
     task_config: {}
   });
 
-  useEffect(() => {
-    if (open) {
-        loadData();
-    }
-  }, [open]);
-
   const loadData = async () => {
     try {
       const [tasksData, historyData, connsData] = await Promise.all([
@@ -71,14 +66,20 @@ export function AutomationDashboard({ open, onOpenChange }: AutomationDashboardP
     }
   };
 
+  useEffect(() => {
+    if (open) {
+        void Promise.resolve().then(loadData);
+    }
+  }, [open]);
+
   const handleCreateTask = async () => {
     if (!newTask.name || !newTask.task_type) return;
 
-    let finalTask = { ...newTask };
+    const finalTask = { ...newTask };
     if (finalTask.task_type === 'batch' && typeof finalTask.task_config === 'string') {
         try {
             finalTask.task_config = { steps: JSON.parse(finalTask.task_config) };
-        } catch (e) {
+        } catch {
             alert("Invalid JSON in batch configuration.");
             return;
         }
@@ -96,6 +97,7 @@ export function AutomationDashboard({ open, onOpenChange }: AutomationDashboardP
         task_config: {}
       });
     } catch (err) {
+      toast.error(((err) as { response?: { data?: { detail?: string } } }).response?.data?.detail || 'Failed to save task');
       console.error("Failed to create task", err);
     }
   };
@@ -113,11 +115,13 @@ export function AutomationDashboard({ open, onOpenChange }: AutomationDashboardP
 
   const handleRunTask = async (id: string) => {
     try {
-      await api.runTaskManually(id);
+      const res = await api.runTaskManually(id);
+      if (res.status === 'error') toast.error('Task failed. See the history for details.');
       // Wait a bit then refresh history
       setTimeout(loadData, 2000);
     } catch (err) {
       console.error("Failed to run task", err);
+      toast.error('Failed to run task');
     }
   };
 
@@ -228,7 +232,7 @@ export function AutomationDashboard({ open, onOpenChange }: AutomationDashboardP
                         { type: "query", config: { connection_id: "...", sql: "..." } },
                         { type: "backup", config: { connection_id: "..." } }
                     ], null, 2)}
-                    onChange={e => setNewTask({ ...newTask, task_config: e.target.value })}
+                    onChange={e => setNewTask({ ...newTask, task_config: e.target.value as unknown as ScheduledTask['task_config'] })}
                 />
                 <p className="text-xs text-muted-foreground">Define a list of steps to execute sequentially.</p>
             </div>
@@ -271,7 +275,7 @@ export function AutomationDashboard({ open, onOpenChange }: AutomationDashboardP
                                     <select 
                                         className="w-full p-2 border rounded bg-background text-foreground"
                                         value={newTask.task_type} 
-                                        onChange={e => setNewTask({...newTask, task_type: e.target.value as any})}
+                                        onChange={e => setNewTask({...newTask, task_type: e.target.value as ScheduledTask['task_type']})}
                                     >
                                         <option value="backup">Backup Database</option>
                                         <option value="sync">Schema Sync</option>

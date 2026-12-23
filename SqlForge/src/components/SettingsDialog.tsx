@@ -5,15 +5,17 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Save, Sparkles, Settings as SettingsIcon, Shield, RefreshCw } from 'lucide-react';
+import { ConnectionSharing } from './ConnectionSharing';
 import { api } from '../api';
 import { toast } from 'sonner';
 
 interface SettingsDialogProps {
     open: boolean;
     onOpenChange: (open: boolean) => void;
+    onConnectionsImported?: () => void;
 }
 
-export default function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
+export default function SettingsDialog({ open, onOpenChange, onConnectionsImported }: SettingsDialogProps) {
     // AI Settings
     const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('gemini_api_key') || '');
     const [aiModel, setAiModel] = useState(() => localStorage.getItem('ai_model') || 'gemini-1.5-flash');
@@ -28,17 +30,11 @@ export default function SettingsDialog({ open, onOpenChange }: SettingsDialogPro
 
     useEffect(() => {
         if (open) {
-            // eslint-disable-next-line react-hooks/set-state-in-effect
             setGeminiApiKey(localStorage.getItem('gemini_api_key') || '');
-            // eslint-disable-next-line react-hooks/set-state-in-effect
             setAiModel(localStorage.getItem('ai_model') || 'gemini-1.5-flash');
-            // eslint-disable-next-line react-hooks/set-state-in-effect
             setOpenAiApiKey(localStorage.getItem('openai_api_key') || '');
-            // eslint-disable-next-line react-hooks/set-state-in-effect
             setPreferredAi(localStorage.getItem('preferred_ai') || 'gemini');
-            // eslint-disable-next-line react-hooks/set-state-in-effect
             setAutoExecute(localStorage.getItem('auto_execute') === 'true');
-            // eslint-disable-next-line react-hooks/set-state-in-effect
             setMaxRows(parseInt(localStorage.getItem('max_rows') || '100'));
         }
     }, [open]);
@@ -214,14 +210,7 @@ export default function SettingsDialog({ open, onOpenChange }: SettingsDialogPro
                         </TabsContent>
 
                         <TabsContent value="security" className="mt-0 space-y-4">
-                             <div className="flex flex-col items-center justify-center py-8 text-center">
-                                <Shield size={48} className="text-muted-foreground/20 mb-4" />
-                                <h3 className="text-sm font-semibold">Security Settings</h3>
-                                <p className="text-xs text-muted-foreground mt-1 max-w-[280px]">
-                                    Configure encrypted storage for connection passwords and secure API key management.
-                                </p>
-                                <Button variant="outline" size="sm" className="mt-4" disabled>Configure Vault</Button>
-                             </div>
+                            <ConnectionSharing onImported={onConnectionsImported} />
                         </TabsContent>
                     </div>
                 </Tabs>

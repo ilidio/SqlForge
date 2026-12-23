@@ -1,8 +1,7 @@
 import sqlglot
-from sqlglot import diff, transpile, parse_one, exp
-from sqlglot.diff import Insert, Remove, Update
+from sqlglot import transpile, parse_one, exp
 from sqlalchemy import inspect
-from database import get_engine
+from database import get_engine, read_only_block, READ_ONLY_ERROR
 from models import ConnectionConfig
 
 def get_dialect(conn_type: str) -> str:
@@ -47,11 +46,17 @@ def translate_sql(sql: str, target_type: str, source_type: str = None) -> dict:
             "target_dialect": target_dialect,
         }
 
+def _quoter(engine, dialect: str):
+    """Renders a reflected name, quoted only when the engine requires it."""
+    preparer = engine.dialect.identifier_preparer
+    return lambda name: exp.to_identifier(name, quoted=preparer.quote(name) != name).sql(dialect=dialect)
+
 def reflect_schema_to_sql(engine, dialect: str) -> str:
     """
     Reflects the database schema and generates a sequence of CREATE TABLE statements.
     """
     inspector = inspect(engine)
+    quote = _quoter(engine, dialect)
     ddl_statements = []
     
     for table_name in inspector.get_table_names():
@@ -71,24 +76,29 @@ def reflect_schema_to_sql(engine, dialect: str) -> str:
             # Only include NOT NULL, most dialects default to nullable
             nullable = "NOT NULL" if not c.get('nullable', True) else ""
             
-            col_def = f"{col_name} {col_type} {nullable}".strip()
+            col_def = f"{quote(col_name)} {col_type} {nullable}".strip()
             column_defs.append(col_def)
         
         if pks:
-            column_defs.append(f"PRIMARY KEY ({', '.join(pks)})")
+            column_defs.append(f"PRIMARY KEY ({', '.join(map(quote, pks))})")
             
         column_defs_str = ",\n  ".join(column_defs)
-        create_table = f"CREATE TABLE {table_name} (\n  {column_defs_str}\n);"
+        create_table = f"CREATE TABLE {quote(table_name)} (\n  {column_defs_str}\n);"
         ddl_statements.append(create_table)
         
     return "\n\n".join(ddl_statements)
 
-def generate_alter_statements(table_name: str, target_expr: exp.Create, source_expr: exp.Create, dialect: str) -> list[str]:
+def generate_alter_statements(table_name: str, target_expr: exp.Create, source_expr: exp.Create, dialect: str) -> tuple[list[str], list[str]]:
     """
-    Attempts to generate ALTER TABLE statements for differences between target and source.
-    If it's too complex, it might return an empty list, signaling a need for fallback.
+    Generates ALTER TABLE statements that migrate target to source.
+
+    Returns (statements, warnings). A difference that can't be expressed as
+    an ALTER becomes a warning for the user to apply by hand: tables are
+    never dropped and recreated, since that destroys their rows.
     """
     statements = []
+    warnings = []
+    target_table = target_expr.this.this.sql(dialect=dialect)
     
     # Extract column definitions
     target_columns = {c.this.name.lower(): c for c in target_expr.this.expressions if isinstance(c, exp.ColumnDef)}
@@ -97,14 +107,15 @@ def generate_alter_statements(table_name: str, target_expr: exp.Create, source_e
     # 1. Add missing columns
     for col_name, col_def in source_columns.items():
         if col_name not in target_columns:
-            # We need to transpile the ColumnDef to the target dialect
-            col_sql = transpile(col_def.sql(), read=None, write=dialect)[0]
-            statements.append(f"ALTER TABLE {table_name} ADD COLUMN {col_sql}")
+            # Render the node directly: re-parsing a bare column definition
+            # turns `age INT` into the expression `age AS INT`.
+            col_sql = col_def.sql(dialect=dialect)
+            statements.append(f"ALTER TABLE {target_table} ADD COLUMN {col_sql}")
             
     # 2. Remove extra columns (Careful! Destructive, but requested for sync)
     for col_name, col_def in target_columns.items():
         if col_name not in source_columns:
-            statements.append(f"ALTER TABLE {table_name} DROP COLUMN {col_name}")
+            statements.append(f"ALTER TABLE {target_table} DROP COLUMN {col_def.this.sql(dialect=dialect)}")
             
     # 3. Modify existing columns (Type changes, etc.)
     for col_name, s_col_def in source_columns.items():
@@ -113,24 +124,30 @@ def generate_alter_statements(table_name: str, target_expr: exp.Create, source_e
             # Compare SQL representation for a simple check
             if s_col_def.sql() != t_col_def.sql():
                 # This varies a lot by dialect. 
-                col_sql = transpile(s_col_def.sql(), read=None, write=dialect)[0]
+                col_sql = s_col_def.sql(dialect=dialect)
                 if dialect == 'postgres':
-                    # Extract type from col_sql (basic heuristic)
-                    parts = col_sql.split(' ')
-                    col_type = parts[1] if len(parts) > 1 else "TEXT"
-                    statements.append(f"ALTER TABLE {table_name} ALTER COLUMN {col_name} TYPE {col_type}")
+                    kind = s_col_def.args.get("kind")
+                    col_type = kind.sql(dialect=dialect) if kind else "TEXT"
+                    column = t_col_def.this.sql(dialect=dialect)
+                    statements.append(f"ALTER TABLE {target_table} ALTER COLUMN {column} TYPE {col_type}")
                 elif dialect == 'mysql':
-                    statements.append(f"ALTER TABLE {table_name} MODIFY COLUMN {col_sql}")
+                    statements.append(f"ALTER TABLE {target_table} MODIFY COLUMN {col_sql}")
                 else:
-                    # Fallback to full recreate if we don't know the ALTER syntax
-                    return []
-                    
-    return statements
+                    warnings.append(f"{table_name}.{col_name}: column definition differs; change it manually")
+
+    # Table-level constraints (primary key, etc.)
+    def constraints(expr):
+        return sorted(c.sql().lower() for c in expr.this.expressions if not isinstance(c, exp.ColumnDef))
+
+    if constraints(target_expr) != constraints(source_expr):
+        warnings.append(f"{table_name}: table constraints differ; change them manually")
+
+    return statements, warnings
 
 from typing import List
 from models import ConnectionConfig, TableSchema
 
-def schema_to_ddl(schemas: List[TableSchema], dialect: str) -> str:
+def schema_to_ddl(schemas: List[TableSchema], dialect: str, quote=str) -> str:
     """
     Converts a list of TableSchema objects into a sequence of CREATE TABLE statements.
     """
@@ -148,14 +165,14 @@ def schema_to_ddl(schemas: List[TableSchema], dialect: str) -> str:
             if c.primary_key:
                 pks.append(c.name)
             
-            col_def = f"{c.name} {col_type}".strip()
+            col_def = f"{quote(c.name)} {col_type}".strip()
             column_defs.append(col_def)
         
         if pks:
-            column_defs.append(f"PRIMARY KEY ({', '.join(pks)})")
+            column_defs.append(f"PRIMARY KEY ({', '.join(map(quote, pks))})")
             
         column_defs_str = ",\n  ".join(column_defs)
-        create_table = f"CREATE TABLE {schema.name} (\n  {column_defs_str}\n);"
+        create_table = f"CREATE TABLE {quote(schema.name)} (\n  {column_defs_str}\n);"
         ddl_statements.append(create_table)
         
     return "\n\n".join(ddl_statements)
@@ -169,7 +186,7 @@ def diff_provided_schema_to_db(desired_schema: List[TableSchema], target_config:
         target_dialect = get_dialect(target_config.type)
         
         # Source is our visual model converted to DDL
-        source_ddl = schema_to_ddl(desired_schema, target_dialect)
+        source_ddl = schema_to_ddl(desired_schema, target_dialect, _quoter(target_engine, target_dialect))
         # Target is the current DB state
         target_ddl = reflect_schema_to_sql(target_engine, target_dialect)
         
@@ -178,7 +195,7 @@ def diff_provided_schema_to_db(desired_schema: List[TableSchema], target_config:
         return _perform_diff(source_ddl, target_ddl, source_dialect, target_dialect, "Visual Model", target_config.name)
     except Exception as e:
         import traceback
-        return {"sql_text": f"-- Error: {str(e)}\n-- {traceback.format_exc()}", "statements": []}
+        return {"sql_text": f"-- Error: {str(e)}\n-- {traceback.format_exc()}", "statements": [], "error": str(e)}
 
 def _perform_diff(source_ddl: str, target_ddl: str, source_dialect: str, target_dialect: str, source_name: str, target_name: str) -> dict:
     header = [
@@ -195,7 +212,7 @@ def _perform_diff(source_ddl: str, target_ddl: str, source_dialect: str, target_
 
     # Use the same dialect for reading both if possible, or read source as target_dialect
     # since we generated it using target conventions in schema_to_ddl
-    source_exprs = [e for e in sqlglot.parse(source_ddl, read=target_dialect) if e]
+    source_exprs = [e for e in sqlglot.parse(source_ddl, read=source_dialect) if e]
     target_exprs = [e for e in sqlglot.parse(target_ddl, read=target_dialect) if e]
     
     target_tables = {}
@@ -215,27 +232,82 @@ def _perform_diff(source_ddl: str, target_ddl: str, source_dialect: str, target_
         table_name = s_table.name.lower()
         
         if table_name not in target_tables:
-            transpiled = transpile(s_expr.sql(), read=source_dialect, write=target_dialect, pretty=True)[0]
+            transpiled = s_expr.sql(dialect=target_dialect, pretty=True)
             final_sql_parts.append(f"-- Create missing table: {table_name}\n{transpiled}\n")
             execution_statements.append(transpiled)
         else:
             t_expr = target_tables[table_name]
-            changes = diff(t_expr, s_expr)
-            if changes:
-                alter_stmts = generate_alter_statements(table_name, t_expr, s_expr, target_dialect)
-                if alter_stmts:
-                    final_sql_parts.append(f"-- Alter existing table: {table_name}\n" + "\n".join(alter_stmts) + "\n")
-                    execution_statements.extend(alter_stmts)
-                else:
-                    transpiled = transpile(s_expr.sql(), read=source_dialect, write=target_dialect, pretty=True)[0]
-                    final_sql_parts.append(f"-- Recreate existing table (complex changes): {table_name}\n{transpiled}\n")
-                    execution_statements.append(f"DROP TABLE IF EXISTS {table_name}")
-                    execution_statements.append(transpiled)
+            alter_stmts, warnings = generate_alter_statements(table_name, t_expr, s_expr, target_dialect)
+            if alter_stmts:
+                final_sql_parts.append(f"-- Alter existing table: {table_name}\n" + "\n".join(f"{stmt};" for stmt in alter_stmts) + "\n")
+                execution_statements.extend(alter_stmts)
+            if warnings:
+                final_sql_parts.append("\n".join(f"-- MANUAL CHANGE NEEDED: {w}" for w in warnings) + "\n")
 
     if not final_sql_parts:
         return {"sql_text": "\n".join(header + ["-- No structural changes detected."]), "statements": []}
 
     return {"sql_text": "\n".join(header + final_sql_parts), "statements": execution_statements}
+
+def _indexes_and_keys(inspector, table: str) -> tuple[dict, dict, list]:
+    """Indexes (incl. unique constraints) and foreign keys, keyed by what they cover rather than by name."""
+    indexes, unsupported = {}, []
+    for index in inspector.get_indexes(table):
+        columns = index.get("column_names") or []
+        if not columns or None in columns:
+            unsupported.append(index["name"])
+            continue
+        indexes[(tuple(c.lower() for c in columns), bool(index.get("unique")))] = (index["name"], columns)
+    for constraint in inspector.get_unique_constraints(table):
+        columns = constraint["column_names"]
+        indexes.setdefault((tuple(c.lower() for c in columns), True), (constraint.get("name"), columns))
+    foreign_keys = {
+        (tuple(c.lower() for c in fk["constrained_columns"]), fk["referred_table"].lower(),
+         tuple(c.lower() for c in fk["referred_columns"])): fk
+        for fk in inspector.get_foreign_keys(table)
+    }
+    return indexes, foreign_keys, unsupported
+
+def diff_indexes_and_keys(source_engine, target_engine, target_dialect: str) -> tuple[list[str], list[str]]:
+    """Statements adding what the target lacks; anything to remove is only reported."""
+    source, target = inspect(source_engine), inspect(target_engine)
+    quote = _quoter(source_engine, target_dialect)
+    target_tables = {t.lower(): t for t in target.get_table_names()}
+    index_statements, key_statements, warnings = [], [], []
+
+    for table in source.get_table_names():
+        indexes, keys, unsupported = _indexes_and_keys(source, table)
+        existing = target_tables.get(table.lower())
+        have_indexes, have_keys = _indexes_and_keys(target, existing)[:2] if existing else ({}, {})
+        name = quote(existing or table)
+        warnings.extend(f"{table}: expression index {i} must be created manually" for i in unsupported)
+
+        for signature, (index_name, columns) in indexes.items():
+            if signature in have_indexes:
+                continue
+            unique = "UNIQUE " if signature[1] else ""
+            index_name = index_name or f"ux_{table}_{'_'.join(columns)}"[:60]
+            index_statements.append(
+                f"CREATE {unique}INDEX {quote(index_name)} ON {name} ({', '.join(map(quote, columns))})")
+        for signature, fk in keys.items():
+            if signature in have_keys:
+                continue
+            if target_dialect == "sqlite":
+                warnings.append(f"{table}: SQLite cannot add the foreign key on {', '.join(fk['constrained_columns'])}")
+                continue
+            fk_name = fk.get("name") or f"fk_{table}_{'_'.join(fk['constrained_columns'])}"[:60]
+            key_statements.append(
+                f"ALTER TABLE {name} ADD CONSTRAINT {quote(fk_name)} "
+                f"FOREIGN KEY ({', '.join(map(quote, fk['constrained_columns']))}) "
+                f"REFERENCES {quote(fk['referred_table'])} ({', '.join(map(quote, fk['referred_columns']))})")
+
+        for columns, unique in have_indexes.keys() - indexes.keys():
+            warnings.append(f"{table}: extra {'unique ' if unique else ''}index on {', '.join(columns)} not dropped")
+        for columns, referred, _ in have_keys.keys() - keys.keys():
+            warnings.append(f"{table}: extra foreign key on {', '.join(columns)} -> {referred} not dropped")
+
+    # Foreign keys last: they may rely on a unique index created above
+    return index_statements + key_statements, warnings
 
 def diff_schemas(source_config: ConnectionConfig, target_config: ConnectionConfig) -> dict:
     """
@@ -252,18 +324,36 @@ def diff_schemas(source_config: ConnectionConfig, target_config: ConnectionConfi
         source_ddl = reflect_schema_to_sql(source_engine, source_dialect)
         target_ddl = reflect_schema_to_sql(target_engine, target_dialect)
         
-        return _perform_diff(source_ddl, target_ddl, source_dialect, target_dialect, source_config.name, target_config.name)
+        result = _perform_diff(source_ddl, target_ddl, source_dialect, target_dialect, source_config.name, target_config.name)
+
+        try:
+            statements, warnings = diff_indexes_and_keys(source_engine, target_engine, target_dialect)
+        except Exception as e:  # must not block the table/column migration
+            statements, warnings = [], [f"indexes and foreign keys could not be compared: {e}"]
+        if statements or warnings:
+            lines = [l for l in result["sql_text"].split("\n")
+                     if l not in ("-- No changes detected.", "-- No structural changes detected.")]
+            if statements:
+                lines += ["-- Indexes and foreign keys"] + [f"{s};" for s in statements]
+            lines += [f"-- MANUAL CHANGE NEEDED: {w}" for w in warnings]
+            result = {"sql_text": "\n".join(lines), "statements": result["statements"] + statements}
+        return result
         
     except Exception as e:
         import traceback
-        return {"sql_text": f"-- Error: {str(e)}\n-- {traceback.format_exc()}", "statements": []}
+        return {"sql_text": f"-- Error: {str(e)}\n-- {traceback.format_exc()}", "statements": [], "error": str(e)}
 
 def sync_schemas(source_config: ConnectionConfig, target_config: ConnectionConfig, dry_run: bool = True):
     """
     Execute the sync process.
     """
     from sqlalchemy import text
+    if not dry_run and read_only_block(target_config):
+        return {"status": "error", "message": READ_ONLY_ERROR, "sql": ""}
+
     result = diff_schemas(source_config, target_config)
+    if result.get("error"):
+        return {"status": "error", "message": f"Schema comparison failed: {result['error']}", "sql": result["sql_text"]}
     sql_text = result["sql_text"]
     statements = result["statements"]
     
@@ -271,7 +361,10 @@ def sync_schemas(source_config: ConnectionConfig, target_config: ConnectionConfi
         return {"status": "success", "message": "Dry run completed", "sql": sql_text}
     
     if not statements:
-        return {"status": "success", "message": "Nothing to synchronize", "sql": sql_text}
+        message = "Nothing to synchronize"
+        if "MANUAL CHANGE NEEDED" in sql_text:
+            message = "Nothing was applied: the remaining differences need manual changes"
+        return {"status": "success", "message": message, "sql": sql_text}
 
     try:
         target_engine = get_engine(target_config)

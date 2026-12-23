@@ -23,7 +23,7 @@ interface MenuProps {
     isConnected?: boolean;
 }
 
-export const MenuBar: React.FC<MenuProps> = ({ onAction, hasActiveTab, activeTabType, hasSelectedConnection, hasConnections, isConnected }) => {
+export const MenuBar: React.FC<MenuProps> = ({ onAction, activeTabType, hasSelectedConnection, hasConnections, isConnected }) => {
     const [openMenu, setOpenMenu] = useState<string | null>(null);
 
     const menus: Record<string, MenuItem[]> = useMemo(() => {
@@ -47,7 +47,7 @@ export const MenuBar: React.FC<MenuProps> = ({ onAction, hasActiveTab, activeTab
             File: [
                 { label: 'New Connection...', icon: <Plus size={14}/>, shortcut: 'Ctrl+N', onClick: () => onAction?.('new_connection') },
                 { divider: true },
-                { label: 'New Query', icon: <Terminal size={14}/>, shortcut: 'Ctrl+Q', onClick: () => onAction?.('new_query'), disabled: !hasSelectedConnection },
+                { label: 'New Query', icon: <Terminal size={14}/>, shortcut: 'Ctrl+T', onClick: () => onAction?.('new_query'), disabled: !hasSelectedConnection },
                 { label: 'Save Query', icon: <Save size={14}/>, shortcut: 'Ctrl+S', onClick: () => onAction?.('save_query'), disabled: activeTabType !== 'query' },
                 { divider: true },
                 { label: 'Settings', icon: <Settings size={14}/>, shortcut: 'Ctrl+,', onClick: () => onAction?.('open_settings') },
@@ -73,6 +73,7 @@ export const MenuBar: React.FC<MenuProps> = ({ onAction, hasActiveTab, activeTab
                 { label: 'Data Transfer...', icon: <Database size={14}/>, onClick: () => onAction?.('data_transfer'), disabled: !hasConnections },
                 { label: 'Data Synchronization...', onClick: () => onAction?.('data_sync'), disabled: !hasConnections },
                 { label: 'Structure Synchronization...', onClick: () => onAction?.('struct_sync'), disabled: !hasConnections },
+                { label: 'Run on Several Connections...', icon: <Zap size={14}/>, onClick: () => onAction?.('multi_query'), disabled: !hasConnections },
                 { label: 'Federated Query...', icon: <Zap size={14}/>, onClick: () => onAction?.('federated_query'), disabled: !hasConnections },
                 { divider: true },
                 { label: 'Data Dictionary...', icon: <Book size={14}/>, onClick: () => onAction?.('open_dictionary'), disabled: !hasSelectedConnection },
@@ -95,7 +96,7 @@ export const MenuBar: React.FC<MenuProps> = ({ onAction, hasActiveTab, activeTab
                 { label: 'About SqlForge', onClick: () => onAction?.('open_about') },
             ]
         };
-    }, [onAction, hasActiveTab, activeTabType, hasSelectedConnection, hasConnections, isConnected]);
+    }, [onAction, activeTabType, hasSelectedConnection, hasConnections, isConnected]);
 
     useEffect(() => {
         const handleClickOutside = () => setOpenMenu(null);

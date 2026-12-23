@@ -8,6 +8,10 @@ from datetime import datetime
 import crypto_utils
 
 def get_data_dir():
+    override = os.environ.get('SQLFORGE_DATA_DIR')
+    if override:
+        os.makedirs(override, exist_ok=True)
+        return override
     if sys.platform == 'win32':
         data_dir = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'SqlForge')
     elif sys.platform == 'darwin':
@@ -46,25 +50,30 @@ def init_db():
     # Favorites table
     c.execute('''CREATE TABLE IF NOT EXISTS favorites
                  (id TEXT PRIMARY KEY, type TEXT, name TEXT, connection_id TEXT, target TEXT, timestamp DATETIME)''')
-                 
+    # Added later: parameter definitions for saved queries
+    if "parameters" not in [row[1] for row in c.execute("PRAGMA table_info(favorites)")]:
+        c.execute("ALTER TABLE favorites ADD COLUMN parameters TEXT")
+
     conn.commit()
     conn.close()
 
-def save_favorite(fav_id: str, fav_type: str, name: str, connection_id: str, target: str):
+def save_favorite(fav_id: str, fav_type: str, name: str, connection_id: str | None, target: str,
+                  parameters: List[Dict[str, Any]] | None = None):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    c.execute("INSERT OR REPLACE INTO favorites (id, type, name, connection_id, target, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-              (fav_id, fav_type, name, connection_id, target, datetime.now()))
+    c.execute("INSERT OR REPLACE INTO favorites (id, type, name, connection_id, target, timestamp, parameters) VALUES (?, ?, ?, ?, ?, ?, ?)",
+              (fav_id, fav_type, name, connection_id, target, datetime.now(), json.dumps(parameters or [])))
     conn.commit()
     conn.close()
 
 def get_favorites() -> List[Dict[str, Any]]:
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    c.execute("SELECT id, type, name, connection_id, target FROM favorites ORDER BY timestamp DESC")
+    c.execute("SELECT id, type, name, connection_id, target, parameters FROM favorites ORDER BY timestamp DESC")
     rows = c.fetchall()
     conn.close()
-    return [{"id": r[0], "type": r[1], "name": r[2], "connection_id": r[3], "target": r[4]} for r in rows]
+    return [{"id": r[0], "type": r[1], "name": r[2], "connection_id": r[3], "target": r[4],
+             "parameters": json.loads(r[5]) if r[5] else []} for r in rows]
 
 def delete_favorite(fav_id: str):
     conn = sqlite3.connect(DB_PATH)

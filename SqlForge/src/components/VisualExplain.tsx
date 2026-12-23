@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import ReactFlow, {
   Background,
   Controls,
@@ -6,25 +6,17 @@ import ReactFlow, {
   type Edge,
   Position,
   useNodesState,
+  type ReactFlowInstance,
   useEdgesState,
-  MarkerType,
   Handle,
   type NodeProps,
   Panel,
 } from 'reactflow';
 import 'reactflow/dist/style.css';
 import dagre from 'dagre';
+import { parseMysqlPlan, parsePostgresPlan } from '@/lib/planGraph';
 import { cn } from '@/lib/utils';
 import { Activity, Clock, Filter, Layers, AlertTriangle, Search, Table } from 'lucide-react';
-
-// --- Helper: Color Logic ---
-const getCostColor = (cost: number, maxCost: number) => {
-    if (maxCost === 0) return 'border-slate-200 bg-white dark:bg-slate-950';
-    const ratio = cost / maxCost;
-    if (ratio > 0.8) return 'border-red-500 bg-red-50 dark:bg-red-950/30';
-    if (ratio > 0.4) return 'border-amber-500 bg-amber-50 dark:bg-amber-950/30';
-    return 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/30';
-};
 
 // --- Custom Node ---
 const PlanNode = ({ data }: NodeProps) => {
@@ -112,184 +104,6 @@ const nodeTypes = {
   planNode: PlanNode,
 };
 
-// --- Parser: Postgres ---
-export const parsePostgresPlan = (plan: any): { nodes: Node[], edges: Edge[] } => {
-    const nodes: Node[] = [];
-    const edges: Edge[] = [];
-    let idCounter = 0;
-    let maxTotalCost = 0;
-
-    const traverse = (node: any, parentId?: string) => {
-        const id = `node-${idCounter++}`;
-        const type = node['Node Type'];
-        const cost = node['Total Cost'] || 0;
-        const rows = node['Plan Rows'] || 0;
-        const actualRows = node['Actual Rows']; // Only available with EXPLAIN ANALYZE
-        const time = node['Actual Total Time']; // Only available with EXPLAIN ANALYZE
-        
-        let label = node['Relation Name'] || node['Index Name'] || '';
-        if (!label && node['Output'] && node['Output'].length > 0) {
-            // Fallback to output alias if relation name missing
-             label = "Computed / Temp";
-        }
-
-        const isFullScan = type === 'Seq Scan';
-        const isIndexScan = type.includes('Index Scan') || type.includes('Bitmap Heap Scan');
-
-        if (cost > maxTotalCost) maxTotalCost = cost;
-
-        nodes.push({
-            id,
-            type: 'planNode',
-            data: { 
-                label, 
-                type, 
-                cost, 
-                rows,
-                actualRows,
-                time,
-                isFullScan,
-                isIndexScan,
-                raw: node 
-            },
-            position: { x: 0, y: 0 }, 
-        });
-
-        if (parentId) {
-            edges.push({
-                id: `e-${parentId}-${id}`,
-                source: parentId,
-                target: id,
-                type: 'smoothstep',
-                markerEnd: { type: MarkerType.ArrowClosed },
-                animated: true, 
-                style: { strokeWidth: 1.5, stroke: '#94a3b8' }
-            });
-        }
-
-        if (node.Plans) {
-            node.Plans.forEach((child: any) => traverse(child, id));
-        }
-    };
-
-    if (Array.isArray(plan)) {
-        plan.forEach((p) => traverse(p.Plan || p));
-    } else {
-        traverse(plan.Plan || plan);
-    }
-
-    // Apply colors
-    nodes.forEach(n => {
-        n.data.colorClass = getCostColor(n.data.cost, maxTotalCost);
-    });
-
-    return { nodes, edges };
-};
-
-// --- Parser: MySQL ---
-export const parseMysqlPlan = (plan: any): { nodes: Node[], edges: Edge[] } => {
-    const nodes: Node[] = [];
-    const edges: Edge[] = [];
-    let idCounter = 0;
-    let maxCost = 0;
-
-    // MySQL JSON format is different. It usually starts with { "query_block": ... }
-    
-    const traverse = (node: any, parentId?: string) => {
-        // MySQL structures are nested in various keys like 'table', 'nested_loop', etc.
-        // We need to identify the "operation"
-        
-        let currentId = `node-${idCounter++}`;
-        let label = '';
-        let type = 'Unknown';
-        let cost = 0;
-        let rows = 0;
-        let children: any[] = [];
-        let isFullScan = false;
-        let isIndexScan = false;
-
-        // Extract Node Info based on keys
-        if (node.query_block) {
-            type = 'Query Block';
-            label = `Select #${node.query_block.select_id}`;
-            cost = parseFloat(node.query_block.cost_info?.query_cost || '0');
-            // Recurse into query_block
-            traverse(node.query_block, parentId);
-            return; // query_block is a container, not a node in the visual tree usually, or we treat its content as the root
-        } 
-        
-        if (node.table) {
-            const t = node.table;
-            type = t.access_type ? `Access: ${t.access_type.toUpperCase()}` : 'Table Access';
-            label = t.table_name;
-            cost = parseFloat(t.cost_info?.eval_cost || '0') + parseFloat(t.cost_info?.read_cost || '0');
-            rows = parseInt(t.rows_examined_per_scan || '0');
-            
-            isFullScan = t.access_type === 'ALL';
-            isIndexScan = ['ref', 'eq_ref', 'const', 'range', 'index'].includes(t.access_type);
-        } else if (node.nested_loop) {
-            type = 'Nested Loop Join';
-            children = node.nested_loop;
-        } else if (node.grouping_operation) {
-             type = 'Grouping';
-             children = [node.grouping_operation]; // Usually has nested table/nested_loop
-        } else if (node.ordering_operation) {
-            type = 'Ordering';
-             children = [node.ordering_operation];
-        }
-        
-        if (cost > maxCost) maxCost = cost;
-
-        // If we identified a node type (other than wrapper query_block which returned early)
-        nodes.push({
-            id: currentId,
-            type: 'planNode',
-            data: { 
-                label, 
-                type, 
-                cost, 
-                rows,
-                isFullScan,
-                isIndexScan,
-                raw: node 
-            },
-            position: { x: 0, y: 0 },
-        });
-
-        if (parentId) {
-             edges.push({
-                id: `e-${parentId}-${currentId}`,
-                source: parentId,
-                target: currentId,
-                type: 'smoothstep',
-                markerEnd: { type: MarkerType.ArrowClosed },
-                animated: true,
-                style: { strokeWidth: 1.5, stroke: '#94a3b8' }
-            });
-        }
-
-        // Handle Children
-        children.forEach(child => traverse(child, currentId));
-    };
-
-    if (plan.query_block) {
-        // Start from children of query_block usually to avoid single root
-        // But let's just traverse the root
-        traverse(plan);
-    } else {
-        // Unknown structure or array
-        console.warn("Unknown MySQL Plan Structure", plan);
-    }
-
-     // Apply colors
-    nodes.forEach(n => {
-        n.data.colorClass = getCostColor(n.data.cost, maxCost);
-    });
-
-    return { nodes, edges };
-};
-
-
 // --- Layout ---
 const getLayoutedElements = (nodes: Node[], edges: Edge[]) => {
   const dagreGraph = new dagre.graphlib.Graph();
@@ -322,13 +136,21 @@ const getLayoutedElements = (nodes: Node[], edges: Edge[]) => {
 };
 
 interface VisualExplainProps {
-    plan: any;
+    plan: unknown;
     dialect: string;
 }
 
 export function VisualExplain({ plan, dialect }: VisualExplainProps) {
     const [nodes, setNodes, onNodesChange] = useNodesState([]);
     const [edges, setEdges, onEdgesChange] = useEdgesState([]);
+    const [flow, setFlow] = useState<ReactFlowInstance | null>(null);
+
+    // The `fitView` prop only applies on mount; each new plan needs re-centring.
+    useEffect(() => {
+        if (!flow) return;
+        const timer = setTimeout(() => flow.fitView({ padding: 0.15 }), 50);
+        return () => clearTimeout(timer);
+    }, [flow, plan]);
 
     useEffect(() => {
         if (!plan) return;
@@ -357,6 +179,16 @@ export function VisualExplain({ plan, dialect }: VisualExplainProps) {
         }
     }, [plan, dialect, setNodes, setEdges]);
 
+    // Only these two have a graph parser; an empty canvas would look like a failure.
+    if (plan && dialect !== 'postgresql' && dialect !== 'mysql') {
+        return (
+            <div className="h-full w-full overflow-auto p-4 text-xs">
+                <p className="mb-2 text-muted-foreground">No graphical plan for {dialect}. Raw plan:</p>
+                <pre className="font-mono whitespace-pre-wrap">{JSON.stringify(plan, null, 2)}</pre>
+            </div>
+        );
+    }
+
     return (
         <div className="h-full w-full bg-slate-50 dark:bg-slate-950 flex flex-col">
             <ReactFlow
@@ -366,12 +198,14 @@ export function VisualExplain({ plan, dialect }: VisualExplainProps) {
                 onEdgesChange={onEdgesChange}
                 nodeTypes={nodeTypes}
                 fitView
+                onInit={setFlow}
                 attributionPosition="bottom-right"
             >
                 <Background gap={16} size={1} />
                 <Controls />
                 <Panel position="top-left" className="bg-background/90 backdrop-blur p-3 rounded-lg border shadow-sm text-xs space-y-2">
-                    <div className="font-bold border-b pb-1">Legend</div>
+                    <details className="space-y-2">
+                    <summary className="font-bold cursor-pointer">Legend</summary>
                     <div className="space-y-1">
                         <div className="font-semibold text-muted-foreground mb-1">Cost / Performance</div>
                         <div className="flex items-center gap-2"><div className="w-3 h-3 bg-red-50 border-2 border-red-500 rounded"></div> High Relative Cost</div>
@@ -393,6 +227,7 @@ export function VisualExplain({ plan, dialect }: VisualExplainProps) {
                              <span>Cardinality Mismatch</span>
                          </div>
                     </div>
+                    </details>
                 </Panel>
             </ReactFlow>
         </div>
