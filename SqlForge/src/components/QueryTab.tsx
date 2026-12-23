@@ -8,6 +8,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 import { cn } from '@/lib/utils';
+import { getInferredTable } from '@/lib/inferTable';
 import { IndexAdvisor } from './IndexAdvisor';
 import { VisualExplain } from './VisualExplain';
 import { BenchmarkDialog } from './BenchmarkDialog';
@@ -45,6 +46,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
   const [sql, setSql] = useState(initialSql);
   const resultsTableRef = useRef<ResultsTableHandle>(null);
   const [result, setResult] = useState<{columns: string[], rows: Record<string, unknown>[], error: string | null, truncated?: boolean, row_limit?: number} | null>(null);
+  const [executedSql, setExecutedSql] = useState(''); // SQL that produced `result`
   const [loading, setLoading] = useState(false);
   const activeQueryIdRef = useRef<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -149,17 +151,18 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
     }
   }, [monaco, fetchSchemaForAutocomplete]);
 
-  const runQuery = async () => {
+  const runQuery = async (querySql: string = sql) => {
     const queryId = crypto.randomUUID();
     activeQueryIdRef.current = queryId;
     setCancelling(false);
     setLoading(true);
     setViewMode('grid');
     try {
-      const res = await api.runQuery(connectionId, sql, undefined, queryId);
+      const res = await api.runQuery(connectionId, querySql, undefined, queryId);
+      setExecutedSql(querySql);
       setResult(res);
       if (!res.error) {
-          saveToHistory(sql);
+          saveToHistory(querySql);
           if (res.truncated) {
               toast.warning(`Result truncated to the first ${res.row_limit ?? res.rows.length} rows`, {
                   description: 'Add a LIMIT/WHERE clause to page through the rest.',
@@ -244,7 +247,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
 
   useImperativeHandle(ref, () => ({
     formatSql,
-    executeQuery: runQuery,
+    executeQuery: () => runQuery(),
     toggleAi,
     undo,
     redo,
@@ -269,7 +272,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
       
       const autoExecute = localStorage.getItem('auto_execute') === 'true';
       if (autoExecute) {
-          setTimeout(() => runQuery(), 100);
+          setTimeout(() => runQuery(res.sql), 100);
       }
     } catch (e: unknown) {
       const message = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail || (e as Error).message || String(e);
@@ -380,30 +383,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
     link.click();
   };
 
-  const getInferredTable = (query: string) => {
-    if (!query) return undefined;
-    const q = query.trim().toUpperCase();
-    // Heuristic: If it's a complex query, don't allow editing
-    if (q.includes(' JOIN ') || 
-        q.includes(' GROUP BY ') || 
-        q.includes(' UNION ') || 
-        q.includes(' DISTINCT ') || 
-        q.includes(' INTERSECT ') || 
-        q.includes(' EXCEPT ')) {
-      return undefined;
-    }
-    
-    // Check if there are multiple tables in FROM
-    const fromMatch = query.match(/FROM\s+([a-zA-Z0-9_,\\s]+)/i);
-    if (fromMatch) {
-        const tablesStr = fromMatch[1];
-        if (tablesStr.includes(',')) return undefined; // Multiple tables
-        return tablesStr.trim().split(/\s+/)[0];
-    }
-    return undefined;
-  };
-
-  const inferredTable = getInferredTable(sql);
+  const inferredTable = getInferredTable(executedSql);
 
   return (
     <div className="flex flex-col h-full bg-background">
@@ -664,7 +644,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
              ) : (
                  <Button
                     size="sm"
-                    onClick={runQuery}
+                    onClick={() => runQuery()}
                     loading={loading && viewMode === 'grid'}
                     className="h-8 text-xs font-bold gap-1.5 px-4 shadow-sm ml-2"
                  >
@@ -713,7 +693,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
                 data={result} 
                 connectionId={connectionId} 
                 tableName={inferredTable}
-                onRefresh={runQuery}
+                onRefresh={() => runQuery(executedSql)}
              />
          ) : (
              <VisualExplain plan={planData} dialect={planDialect} />

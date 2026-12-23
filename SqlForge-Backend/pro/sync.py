@@ -1,6 +1,5 @@
 import sqlglot
-from sqlglot import diff, transpile, parse_one, exp
-from sqlglot.diff import Insert, Remove, Update
+from sqlglot import transpile, parse_one, exp
 from sqlalchemy import inspect
 from database import get_engine
 from models import ConnectionConfig
@@ -83,12 +82,16 @@ def reflect_schema_to_sql(engine, dialect: str) -> str:
         
     return "\n\n".join(ddl_statements)
 
-def generate_alter_statements(table_name: str, target_expr: exp.Create, source_expr: exp.Create, dialect: str) -> list[str]:
+def generate_alter_statements(table_name: str, target_expr: exp.Create, source_expr: exp.Create, dialect: str) -> tuple[list[str], list[str]]:
     """
-    Attempts to generate ALTER TABLE statements for differences between target and source.
-    If it's too complex, it might return an empty list, signaling a need for fallback.
+    Generates ALTER TABLE statements that migrate target to source.
+
+    Returns (statements, warnings). A difference that can't be expressed as
+    an ALTER becomes a warning for the user to apply by hand: tables are
+    never dropped and recreated, since that destroys their rows.
     """
     statements = []
+    warnings = []
     
     # Extract column definitions
     target_columns = {c.this.name.lower(): c for c in target_expr.this.expressions if isinstance(c, exp.ColumnDef)}
@@ -97,8 +100,9 @@ def generate_alter_statements(table_name: str, target_expr: exp.Create, source_e
     # 1. Add missing columns
     for col_name, col_def in source_columns.items():
         if col_name not in target_columns:
-            # We need to transpile the ColumnDef to the target dialect
-            col_sql = transpile(col_def.sql(), read=None, write=dialect)[0]
+            # Render the node directly: re-parsing a bare column definition
+            # turns `age INT` into the expression `age AS INT`.
+            col_sql = col_def.sql(dialect=dialect)
             statements.append(f"ALTER TABLE {table_name} ADD COLUMN {col_sql}")
             
     # 2. Remove extra columns (Careful! Destructive, but requested for sync)
@@ -113,19 +117,24 @@ def generate_alter_statements(table_name: str, target_expr: exp.Create, source_e
             # Compare SQL representation for a simple check
             if s_col_def.sql() != t_col_def.sql():
                 # This varies a lot by dialect. 
-                col_sql = transpile(s_col_def.sql(), read=None, write=dialect)[0]
+                col_sql = s_col_def.sql(dialect=dialect)
                 if dialect == 'postgres':
-                    # Extract type from col_sql (basic heuristic)
-                    parts = col_sql.split(' ')
-                    col_type = parts[1] if len(parts) > 1 else "TEXT"
+                    kind = s_col_def.args.get("kind")
+                    col_type = kind.sql(dialect=dialect) if kind else "TEXT"
                     statements.append(f"ALTER TABLE {table_name} ALTER COLUMN {col_name} TYPE {col_type}")
                 elif dialect == 'mysql':
                     statements.append(f"ALTER TABLE {table_name} MODIFY COLUMN {col_sql}")
                 else:
-                    # Fallback to full recreate if we don't know the ALTER syntax
-                    return []
-                    
-    return statements
+                    warnings.append(f"{table_name}.{col_name}: column definition differs; change it manually")
+
+    # Table-level constraints (primary key, etc.)
+    def constraints(expr):
+        return sorted(c.sql().lower() for c in expr.this.expressions if not isinstance(c, exp.ColumnDef))
+
+    if constraints(target_expr) != constraints(source_expr):
+        warnings.append(f"{table_name}: table constraints differ; change them manually")
+
+    return statements, warnings
 
 from typing import List
 from models import ConnectionConfig, TableSchema
@@ -220,17 +229,12 @@ def _perform_diff(source_ddl: str, target_ddl: str, source_dialect: str, target_
             execution_statements.append(transpiled)
         else:
             t_expr = target_tables[table_name]
-            changes = diff(t_expr, s_expr)
-            if changes:
-                alter_stmts = generate_alter_statements(table_name, t_expr, s_expr, target_dialect)
-                if alter_stmts:
-                    final_sql_parts.append(f"-- Alter existing table: {table_name}\n" + "\n".join(alter_stmts) + "\n")
-                    execution_statements.extend(alter_stmts)
-                else:
-                    transpiled = transpile(s_expr.sql(), read=source_dialect, write=target_dialect, pretty=True)[0]
-                    final_sql_parts.append(f"-- Recreate existing table (complex changes): {table_name}\n{transpiled}\n")
-                    execution_statements.append(f"DROP TABLE IF EXISTS {table_name}")
-                    execution_statements.append(transpiled)
+            alter_stmts, warnings = generate_alter_statements(table_name, t_expr, s_expr, target_dialect)
+            if alter_stmts:
+                final_sql_parts.append(f"-- Alter existing table: {table_name}\n" + "\n".join(f"{stmt};" for stmt in alter_stmts) + "\n")
+                execution_statements.extend(alter_stmts)
+            if warnings:
+                final_sql_parts.append("\n".join(f"-- MANUAL CHANGE NEEDED: {w}" for w in warnings) + "\n")
 
     if not final_sql_parts:
         return {"sql_text": "\n".join(header + ["-- No structural changes detected."]), "statements": []}
@@ -271,7 +275,10 @@ def sync_schemas(source_config: ConnectionConfig, target_config: ConnectionConfi
         return {"status": "success", "message": "Dry run completed", "sql": sql_text}
     
     if not statements:
-        return {"status": "success", "message": "Nothing to synchronize", "sql": sql_text}
+        message = "Nothing to synchronize"
+        if "MANUAL CHANGE NEEDED" in sql_text:
+            message = "Nothing was applied: the remaining differences need manual changes"
+        return {"status": "success", "message": message, "sql": sql_text}
 
     try:
         target_engine = get_engine(target_config)

@@ -1,3 +1,4 @@
+import tempfile
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from models import ConnectionConfig, TableInfo, ColumnInfo, ForeignKeyInfo, TableSchema, AlterTableRequest, ColumnDefinition, IndexInfo
@@ -1010,7 +1011,7 @@ def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None
 
         result = outcome["result"]
         if result.returns_rows:
-            columns = result.keys()
+            columns = list(result.keys())
             # Fetch one extra row beyond the cap so we can tell whether
             # the result set was actually truncated, without ever
             # materializing more than `limit + 1` rows in memory.
@@ -1019,6 +1020,11 @@ def execute_query(config: ConnectionConfig, query_str: str, max_rows: int = None
             if truncated:
                 fetched = fetched[:limit]
             rows = [dict(row._mapping) for row in fetched]
+            # DML with RETURNING/OUTPUT also yields rows and must be committed.
+            # Read-only connections keep the implicit rollback.
+            result.close()
+            if not read_only_block(config):
+                conn.commit()
             return {"columns": list(columns), "rows": rows, "error": None, "truncated": truncated, "row_limit": limit}
         else:
             conn.commit()
@@ -1052,29 +1058,38 @@ def import_data(config: ConnectionConfig, table_name: str, file_contents: bytes,
                     yield row
             else:
                 yield data
-        elif file_format == 'xml':
+        elif file_format in ['xml', 'excel', 'xlsx', 'xls']:
             import pandas as pd
-            df = pd.read_xml(io.BytesIO(file_contents))
-            for _, row in df.iterrows():
-                yield row.to_dict()
-        elif file_format in ['excel', 'xlsx', 'xls']:
-            import pandas as pd
-            df = pd.read_excel(io.BytesIO(file_contents))
-            for _, row in df.iterrows():
-                yield {k: (None if pd.isna(v) else v) for k, v in row.to_dict().items()}
+            reader = pd.read_xml if file_format == 'xml' else pd.read_excel
+            df = reader(io.BytesIO(file_contents))
+            # astype(object) yields native Python values and lets NaN become None
+            yield from df.astype(object).where(df.notna(), None).to_dict('records')
         elif file_format == 'dbf':
             from dbfread import DBF
-            # dbfread needs a file path or a file-like object that supports seek
-            # We'll write it to a temp file first if needed, but io.BytesIO might work
-            with io.BytesIO(file_contents) as f:
-                dbf = DBF('', filedata=f)
-                for record in dbf:
+            # dbfread only reads from a path
+            with tempfile.NamedTemporaryFile(suffix='.dbf', delete=False) as f:
+                f.write(file_contents)
+            try:
+                for record in DBF(f.name):
                     yield dict(record)
+            finally:
+                os.unlink(f.name)
         elif file_format == 'access':
              # MS Access requires pyodbc and a driver (e.g. MDBTools or ACE)
              # This is highly environment dependent.
              raise Exception("Direct MS Access import requires server-side ODBC drivers.")
+        else:
+            raise Exception(f"Unsupported import format: {file_format}")
 
+    try:
+        rows = list(get_rows())
+        if not all(isinstance(row, dict) for row in rows):
+            raise Exception("Expected a list of objects.")
+    except Exception as e:
+        return {"success": False, "error": f"Could not read file: {str(e)}"}
+
+    if mode == 'truncate' and not rows:
+        return {"success": False, "error": "The file has no rows, so nothing was deleted."}
 
     if config.type == 'redis':
         try:
@@ -1091,7 +1106,7 @@ def import_data(config: ConnectionConfig, table_name: str, file_contents: bytes,
             
             pipe = r.pipeline()
             total = 0
-            for row in get_rows():
+            for row in rows:
                 key = row.get('key') or row.get('id') or f"imported:{total}"
                 pipe.set(key, json.dumps(row) if len(row) > 2 or 'value' not in row else row.get('value', ''))
                 total += 1
@@ -1119,7 +1134,7 @@ def import_data(config: ConnectionConfig, table_name: str, file_contents: bytes,
             
             batch = []
             total = 0
-            for row in get_rows():
+            for row in rows:
                 batch.append(row)
                 if len(batch) >= 1000:
                     db[table_name].insert_many(batch)
@@ -1136,24 +1151,7 @@ def import_data(config: ConnectionConfig, table_name: str, file_contents: bytes,
     batch_size = 1000
     
     try:
-        # 1. Prepare Data Generator
-        def get_rows():
-            if file_format == 'csv':
-                content_str = file_contents.decode('utf-8')
-                csv_reader = csv.DictReader(io.StringIO(content_str))
-                for row in csv_reader:
-                    yield {k: (None if v == '' else v) for k, v in row.items()}
-            elif file_format == 'json':
-                content_str = file_contents.decode('utf-8')
-                data = json.loads(content_str)
-                if isinstance(data, list):
-                    for row in data:
-                        yield row
-                else:
-                    raise Exception("Invalid JSON format. Expected list of objects.")
-
-        # 2. Execute in Batches
-        row_gen = get_rows()
+        row_gen = iter(rows)
         total_imported = 0
         
         table_name = validate_identifier(table_name, "table name")
