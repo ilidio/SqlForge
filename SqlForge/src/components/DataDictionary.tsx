@@ -1,5 +1,5 @@
 import { errorMessage } from '@/lib/errors';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { api, type TableSchema } from '../api';
@@ -12,20 +12,15 @@ interface DataDictionaryProps {
     open: boolean;
     onOpenChange: (open: boolean) => void;
     connectionId: string | null;
+    connectionName?: string;
 }
 
-export default function DataDictionary({ open, onOpenChange, connectionId }: DataDictionaryProps) {
+export default function DataDictionary({ open, onOpenChange, connectionId, connectionName }: DataDictionaryProps) {
     const [loading, setLoading] = useState(false);
     const [schemas, setSchemas] = useState<TableSchema[]>([]);
     const [search, setSearch] = useState('');
 
-    useEffect(() => {
-        if (open && connectionId) {
-            fetchSchema();
-        }
-    }, [open, connectionId]);
-
-    const fetchSchema = async () => {
+    const fetchSchema = useCallback(async () => {
         if (!connectionId) return;
         setLoading(true);
         try {
@@ -36,7 +31,11 @@ export default function DataDictionary({ open, onOpenChange, connectionId }: Dat
         } finally {
             setLoading(false);
         }
-    };
+    }, [connectionId]);
+
+    useEffect(() => {
+        if (open) fetchSchema();
+    }, [open, fetchSchema]);
 
     const filteredSchemas = schemas.filter(s => 
         s.name.toLowerCase().includes(search.toLowerCase()) ||
@@ -207,7 +206,7 @@ Generated on ${new Date().toLocaleString()}
                     <div className="flex items-center gap-4">
                         <div className="flex items-center gap-1.5">
                             <Database size={12} />
-                            Connected to <span className="text-foreground font-bold">{connectionId}</span>
+                            Connected to <span className="text-foreground font-bold">{connectionName ?? connectionId}</span>
                         </div>
                         <div className="flex items-center gap-1.5">
                             <TableIcon size={12} />

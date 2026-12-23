@@ -28,37 +28,19 @@ import { api, type ConnectionConfig } from './api';
 import { useTheme } from './lib/ThemeContext';
 import { Toaster, toast } from 'sonner';
 import { X, Database, Plus } from 'lucide-react';
+import { useConnections } from './hooks/useConnections';
+import { useConnectionHealth } from './hooks/useConnectionHealth';
+import { useTabs } from './hooks/useTabs';
 import { MultiQueryDialog } from './components/MultiQueryDialog';
-import { buildCountQuery, buildTableQuery, clampPageSize, isSqlDb, type TableQuery } from './lib/sqlDialect';
+import { isSqlDb } from './lib/sqlDialect';
 import { errorMessage } from './lib/errors';
-import { queryError } from './lib/queryResult';
-import type { QueryParameter } from './lib/queryParams';
 import { useTaskFailureAlerts } from './lib/useTaskFailureAlerts';
 import { cn } from '@/lib/utils';
-
-interface Tab {
-  id: string;
-  title: string;
-  type: 'query' | 'table' | 'browser' | 'diagram' | 'schema' | 'builder' | 'locks';
-  connectionId: string;
-  content?: string; // For query: sql; For table: tableName; For schema: tableName
-  parameters?: QueryParameter[];
-  data?: {columns: string[], rows: Record<string, unknown>[], error: string | null};
-  sortColumn?: string | null;
-  sortDirection?: 'ASC' | 'DESC' | null;
-  pageSize?: number;
-  page?: number;
-  totalRows?: number;
-}
 
 function App() {
   const { theme, setTheme } = useTheme();
   const activeQueryTabRef = React.useRef<QueryTabHandle>(null);
   const activeTableTabRef = React.useRef<ResultsTableHandle>(null);
-  const [tabs, setTabs] = useState<Tab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string | null>(null);
-  const [connections, setConnections] = useState<ConnectionConfig[]>([]);
-  const [loadingConnections, setLoadingConnections] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
@@ -82,55 +64,31 @@ function App() {
   const [isFocusMode, setIsFocusMode] = useState(false);
   const [helpTab, setHelpTab] = useState('shortcuts');
   const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
-  const [polledStatuses, setHealthStatuses] = useState<Record<string, 'online' | 'offline'>>({});
-  // A manual disconnect must survive the next health poll until the user reconnects.
-  const [disconnected, setDisconnected] = useState<Set<string>>(new Set());
-  const healthStatuses = React.useMemo(() => {
-    const statuses = { ...polledStatuses };
-    disconnected.forEach(id => { statuses[id] = 'offline'; });
-    return statuses;
-  }, [polledStatuses, disconnected]);
-  // Latest table request per tab: older responses are dropped.
-  const tableRequests = React.useRef<Record<string, number>>({});
   const [isMultiQueryOpen, setIsMultiQueryOpen] = useState(false);
   useTaskFailureAlerts();
   const [editingConnection, setEditingConnection] = useState<ConnectionConfig | null>(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+  const { connections, loadingConnections } = useConnections(refreshTrigger);
+  const { healthStatuses, disconnect: markDisconnected, markConnected } = useConnectionHealth(refreshTrigger);
+  const {
+    tabs, activeTabId, setActiveTabId, activeTab,
+    handleOpenBuilder, handleOpenLocks, handleOpenQuery, handleOpenBrowser, handleOpenDiagram,
+    handleOpenSchema, handleSelectTable, openKey, loadTable, viewOf,
+    handleSort, handlePageSizeChange, handlePageChange, handleSqlChange, closeTab, closeTabsWhere, dbTypeOf,
+  } = useTabs(connections);
   const [isConfirmDeleteOpen, setIsConfirmDeleteOpen] = useState(false);
   const [connectionToDelete, setConnectionToDelete] = useState<string | null>(null);
   const [isConfirmDeleteAllOpen, setIsConfirmDeleteAllOpen] = useState(false);
   const [isConfirmDropOpen, setIsConfirmDropOpen] = useState(false);
   const [objectToDrop, setObjectToDrop] = useState<{connId: string, name: string, type: string} | null>(null);
 
-  const checkHealth = async () => {
-    try {
-        const health = await api.getConnectionsHealth();
-        setHealthStatuses(health);
-    } catch (e) {
-        console.error("Health check failed", e);
-    }
-  };
-
-
-  useEffect(() => {
-    setLoadingConnections(true);
-    api.getConnections().then(conns => {
-        setConnections(conns);
-        setLoadingConnections(false);
-    });
-    checkHealth();
-  }, [refreshTrigger]);
-
-  useEffect(() => {
-    const interval = setInterval(checkHealth, 30000); // Check every 30s
-    return () => clearInterval(interval);
-  }, []);
-
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Ignore if typing in an input or textarea
       const target = e.target as HTMLElement;
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
+      // View shortcuts work everywhere, including inside the editor's textarea.
+      const global = ['F8', 'F11', 'F12'].includes(e.key) || ((e.metaKey || e.ctrlKey) && e.key === 'k');
+      if (!global && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
           return;
       }
 
@@ -140,8 +98,8 @@ function App() {
         setIsCommandPaletteOpen(prev => !prev);
       }
       
-      // New Query (⌘Q)
-      if ((e.metaKey || e.ctrlKey) && e.key === 'q') {
+      // New Query (⌘T; macOS reserves ⌘Q for quitting the app, Ctrl+Q still works)
+      if ((e.metaKey || e.ctrlKey) && (e.key === 't' || e.key === 'q')) {
           e.preventDefault();
           if (selectedConnectionId) {
               handleOpenQuery(selectedConnectionId);
@@ -198,9 +156,10 @@ function App() {
           });
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedConnectionId, connections, activeTabId, tabs]);
+    // Capture phase: Monaco stops propagation of the keys it handles.
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [selectedConnectionId, connections, activeTabId, tabs, handleOpenQuery]);
 
   // Editor shortcuts run in the capture phase and ignore the input guard above,
   // because Monaco types into a textarea and swallows the keys it handles.
@@ -230,186 +189,6 @@ function App() {
     return () => window.removeEventListener('keydown', handleEditorKeys, true);
   }, [activeTabId, tabs]);
 
-  const handleOpenBuilder = (connId: string) => {
-    const newTab: Tab = {
-        id: Math.random().toString(36).substring(7),
-        title: 'Query Builder',
-        type: 'builder',
-        connectionId: connId
-    };
-    setTabs([...tabs, newTab]);
-    setActiveTabId(newTab.id);
-  };
-
-  const handleOpenLocks = (connId: string) => {
-    const existing = tabs.find(t => t.type === 'locks' && t.connectionId === connId);
-    if (existing) {
-        setActiveTabId(existing.id);
-        return;
-    }
-    const newTab: Tab = {
-        id: Math.random().toString(36).substring(7),
-        title: 'Lock Visualizer',
-        type: 'locks',
-        connectionId: connId
-    };
-    setTabs([...tabs, newTab]);
-    setActiveTabId(newTab.id);
-  };
-
-  const handleOpenQuery = (connId: string, sql: string = 'SELECT * FROM ', parameters?: QueryParameter[]) => {
-    const newTab: Tab = {
-      id: Math.random().toString(36).substring(7),
-      title: 'Query',
-      type: 'query',
-      connectionId: connId,
-      content: sql,
-      parameters
-    };
-    setTabs([...tabs, newTab]);
-    setActiveTabId(newTab.id);
-  };
-
-  const handleOpenBrowser = async (connId: string) => {
-    const existing = tabs.find(t => t.type === 'browser' && t.connectionId === connId);
-    if (existing) {
-        setActiveTabId(existing.id);
-        return;
-    }
-
-    try {
-        const conns = await api.getConnections();
-        const conn = conns.find(c => c.id === connId);
-        const newTab: Tab = {
-            id: Math.random().toString(36).substring(7),
-            title: conn?.name || 'Object Browser',
-            type: 'browser',
-            connectionId: connId
-        };
-        setTabs([...tabs, newTab]);
-        setActiveTabId(newTab.id);
-    } catch {
-        toast.error("Error opening Object Browser");
-    }
-  };
-
-  const handleOpenDiagram = (connId: string) => {
-    const existing = tabs.find(t => t.type === 'diagram' && t.connectionId === connId);
-    if (existing) {
-        setActiveTabId(existing.id);
-        return;
-    }
-
-    const conn = connections.find(c => c.id === connId);
-    const newTab: Tab = {
-        id: Math.random().toString(36).substring(7),
-        title: `ER Diagram: ${conn?.name || 'Unknown'} `,
-        type: 'diagram',
-        connectionId: connId
-    };
-    setTabs([...tabs, newTab]);
-    setActiveTabId(newTab.id);
-  };
-
-  const handleOpenSchema = (connId: string, tableName: string) => {
-    const existing = tabs.find(t => t.type === 'schema' && t.connectionId === connId && t.content === tableName);
-    if (existing) {
-        setActiveTabId(existing.id);
-        return;
-    }
-
-    const newTab: Tab = {
-        id: Math.random().toString(36).substring(7),
-        title: `Design: ${tableName}`,
-        type: 'schema',
-        connectionId: connId,
-        content: tableName
-    };
-    setTabs([...tabs, newTab]);
-    setActiveTabId(newTab.id);
-  };
-
-  const dbTypeOf = (connId: string) => connections.find(c => c.id === connId)?.type;
-
-  /** Runs the query for a table tab's current page/sort; only the newest response is applied. */
-  const loadTable = async (tabId: string, connId: string, table: string, view: TableQuery) => {
-    const request = (tableRequests.current[tabId] ?? 0) + 1;
-    tableRequests.current[tabId] = request;
-    const dbType = dbTypeOf(connId);
-    const apply = (patch: Partial<Tab>) => {
-      if (tableRequests.current[tabId] !== request) return;
-      setTabs(prev => prev.map(t => t.id === tabId ? { ...t, ...patch } : t));
-    };
-    try {
-      const data = await api.runQuery(connId, isSqlDb(dbType) ? buildTableQuery(table, dbType, view) : table);
-      apply({ data });
-      if (isSqlDb(dbType) && !queryError(data)) {
-        const count = await api.runQuery(connId, buildCountQuery(table, dbType));
-        const total = Number(Object.values(count.rows?.[0] ?? {})[0]);
-        if (Number.isFinite(total)) apply({ totalRows: total });
-      }
-    } catch (e) {
-      apply({ data: { columns: [], rows: [], error: errorMessage(e) } });
-    }
-  };
-
-  const viewOf = (tab: Tab): TableQuery => {
-    const limit = clampPageSize(tab.pageSize);
-    return { limit, offset: ((tab.page || 1) - 1) * limit, sortColumn: tab.sortColumn, sortDirection: tab.sortDirection };
-  };
-
-  const handleSelectTable = async (connId: string, tableName: string) => {
-    const tabId = Math.random().toString(36).substring(7);
-    const newTab: Tab = {
-      id: tabId,
-      title: tableName,
-      type: 'table',
-      connectionId: connId,
-      content: tableName,
-      data: { columns: [], rows: [], error: null },
-      pageSize: clampPageSize(undefined),
-      page: 1,
-      totalRows: 0
-    };
-
-    setTabs(prev => [...prev, newTab]);
-    setActiveTabId(tabId);
-    await loadTable(tabId, connId, tableName, viewOf(newTab));
-  };
-
-  const updateTableView = async (tabId: string, patch: Partial<Tab>) => {
-    const tab = tabs.find(t => t.id === tabId);
-    if (!tab || tab.type !== 'table' || !isSqlDb(dbTypeOf(tab.connectionId))) return;
-    const next = { ...tab, ...patch };
-    setTabs(prev => prev.map(t => t.id === tabId ? { ...t, ...patch } : t));
-    await loadTable(tabId, next.connectionId, next.content!, viewOf(next));
-  };
-
-  const handleSort = (tabId: string, column: string, direction: 'ASC' | 'DESC' | null) =>
-    updateTableView(tabId, { sortColumn: column, sortDirection: direction, page: 1 });
-
-  const handlePageSizeChange = (tabId: string, size: number) => {
-    setTabs(prev => prev.map(t => t.id === tabId ? { ...t, pageSize: size, page: 1 } : t));
-  };
-
-  const handlePageChange = (tabId: string, page: number) => updateTableView(tabId, { page: Math.max(1, page) });
-
-  const handleSqlChange = (tabId: string, sql: string) => {
-    setTabs(prev => prev.map(t => t.id === tabId ? { ...t, content: sql } : t));
-  };
-
-  const closeTab = (id: string, e?: React.MouseEvent | { stopPropagation: () => void }) => {
-    e?.stopPropagation();
-    const newTabs = tabs.filter(t => t.id !== id);
-    setTabs(newTabs);
-    if (activeTabId === id && newTabs.length > 0) {
-      setActiveTabId(newTabs[newTabs.length - 1].id);
-    } else if (newTabs.length === 0) {
-      setActiveTabId(null);
-    }
-  };
-
-  const activeTab = tabs.find(t => t.id === activeTabId);
   const effectiveConnectionId = activeTab?.connectionId || selectedConnectionId;
   const isConnected = effectiveConnectionId ? healthStatuses[effectiveConnectionId] === 'online' : false;
 
@@ -418,7 +197,7 @@ function App() {
       try {
           await api.deleteConnection(connectionToDelete);
           setRefreshTrigger(prev => prev + 1);
-          setTabs(tabs.filter(t => t.connectionId !== connectionToDelete));
+          closeTabsWhere(t => t.connectionId === connectionToDelete);
           if (selectedConnectionId === connectionToDelete) setSelectedConnectionId(null);
           toast.success("Connection deleted successfully");
       } catch {
@@ -432,7 +211,7 @@ function App() {
       try {
           await api.deleteAllConnections();
           setRefreshTrigger(prev => prev + 1);
-          setTabs([]);
+          closeTabsWhere(() => true);
           setSelectedConnectionId(null);
           toast.success("All connections removed");
       } catch {
@@ -449,7 +228,7 @@ function App() {
           toast.success(`${objectToDrop.type} dropped successfully`);
           setRefreshTrigger(prev => prev + 1);
           // Close any tabs related to this table
-          setTabs(tabs.filter(t => !(t.connectionId === objectToDrop.connId && t.content === objectToDrop.name)));
+          closeTabsWhere(t => t.connectionId === objectToDrop.connId && t.content === objectToDrop.name);
       } catch (e) {
           toast.error(`Error dropping ${objectToDrop.type}: ${errorMessage(e)}`);
       } finally {
@@ -458,15 +237,9 @@ function App() {
   };
 
   const disconnect = (connId: string) => {
-    setDisconnected(prev => new Set(prev).add(connId));
+    markDisconnected(connId);
     toast.info("Disconnected");
   };
-
-  const markConnected = (connId: string) => setDisconnected(prev => {
-    const next = new Set(prev);
-    next.delete(connId);
-    return next;
-  });
 
   const connect = async (connId: string, verb: 'Connected' | 'Reconnected' = 'Connected') => {
     const conn = connections.find(c => c.id === connId);
@@ -715,25 +488,7 @@ function App() {
                     onPageSizeChange={(size) => handlePageSizeChange(activeTab.id, size)}
                     onPageChange={(page) => handlePageChange(activeTab.id, page)}
                     onRefresh={() => loadTable(activeTab.id, activeTab.connectionId, activeTab.content!, viewOf(activeTab))}
-                    onSelectKey={async (key) => {
-                        const tabId = Math.random().toString(36).substring(7);
-                        const newTab: Tab = {
-                          id: tabId,
-                          title: key,
-                          type: 'table',
-                          connectionId: activeTab.connectionId,
-                          content: key,
-                          data: { columns: [], rows: [], error: null }
-                        };
-                        setTabs(prev => [...prev, newTab]);
-                        setActiveTabId(tabId);
-                        try {
-                            const res = await api.runQuery(activeTab.connectionId, key);
-                            setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: res } : t));
-                        } catch (e) {
-                            setTabs(prev => prev.map(t => t.id === tabId ? { ...t, data: { columns: [], rows: [], error: errorMessage(e) } } : t));
-                        }
-                    }}
+                    onSelectKey={(key) => openKey(activeTab.connectionId, key)}
                   />
                 )}
                 {activeTab.type === 'browser' && (
@@ -842,6 +597,7 @@ function App() {
         open={isDictionaryOpen}
         onOpenChange={setIsDictionaryOpen}
         connectionId={effectiveConnectionId}
+        connectionName={connections.find(c => c.id === effectiveConnectionId)?.name}
       />
 
       <ExportWizard 

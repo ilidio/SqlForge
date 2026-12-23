@@ -23,7 +23,7 @@ export const CommandPalette: React.FC<Props> = ({ open, onOpenChange, onAction }
     const [selectedIndex, setSelectedIndex] = useState(0);
 
     const commands: Command[] = [
-        { id: 'new-query', label: 'New Query', description: 'Open a new SQL editor tab', icon: <Terminal size={16}/>, shortcut: '⌘Q', action: () => onAction('new_query') },
+        { id: 'new-query', label: 'New Query', description: 'Open a new SQL editor tab', icon: <Terminal size={16}/>, shortcut: '⌘T', action: () => onAction('new_query') },
         { id: 'new-conn', label: 'New Connection', description: 'Set up a new database connection', icon: <Plus size={16}/>, shortcut: '⌘N', action: () => onAction('new_connection') },
         { id: 'settings', label: 'Open Settings', description: 'Configure application preferences', icon: <Settings size={16}/>, shortcut: '⌘,', action: () => onAction('open_settings') },
         { id: 'ai-chat', label: 'Ask AI Copilot', description: 'Generate SQL using natural language', icon: <Sparkles size={16} className="text-purple-500"/>, action: () => onAction('ai_copilot') },

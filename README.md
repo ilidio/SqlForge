@@ -205,12 +205,12 @@ SqlForge is built around these principles:
 
 ## Known Gaps / Roadmap
 
-- **SSL/TLS** is opt-in per connection, not forced. It has not been exercised against servers with TLS enabled. SQL Server supports `require` only.
-- **Restore:** Redis `.rdb` files and logical JSON backup folders can't be restored.
+- **SSL/TLS** is opt-in per connection, not forced. It has been exercised against TLS servers for PostgreSQL, MySQL, Redis, MongoDB and SQL Server, but not Oracle, and not with the native backup tools. SQL Server `verify-ca`/`verify-full` need a CA certificate file, and client certificates aren't supported there.
+- **Restore:** Redis `.rdb` files can't be restored (use the DUMP-based backup). Logical JSON folders only add rows: existing tables are required, and tables without a primary key must be empty. MongoDB native backup needs `mongodump`/`mongorestore` installed.
 - **Sync:** schema sync only adds; drops and changes it can't express are listed as manual steps. Data sync needs a primary key and never deletes.
-- **Monitoring:** realtime metrics are still placeholders.
-- **Test coverage:** several dialogs have no component tests, and most engine-specific paths are tested with mocks or SQLite.
-- **Frontend state:** `App.tsx` and `Sidebar.tsx` hold most of the app's state directly; worth extracting before more features land on top.
+- **Monitoring:** realtime metrics are exposed at `/monitor/metrics/{conn_id}` but the UI doesn't show them yet; Oracle needs access to the `v$` views.
+- **Test coverage:** most engine-specific paths are tested with mocks or SQLite; TLS tests against real servers only run when `SQLFORGE_TLS_DIR` / `SQLFORGE_MSSQL_TLS_DIR` are set.
+- **Frontend state:** tabs, connections and sidebar data live in hooks under `SqlForge/src/hooks/`; `App.tsx` is still large.
 
 ---
 

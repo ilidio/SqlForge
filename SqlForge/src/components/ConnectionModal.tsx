@@ -56,6 +56,8 @@ export const ConnectionModal: React.FC<Props> = ({ isOpen, onClose, onSave, edit
     }
   };
 
+  const [msg, setMsg] = useState('');
+
   useEffect(() => {
     if (editingConnection) {
         setConfig(editingConnection);
@@ -73,8 +75,9 @@ export const ConnectionModal: React.FC<Props> = ({ isOpen, onClose, onSave, edit
             read_only: false
         });
     }
+    // A result from the previous opening says nothing about this connection.
+    setMsg('');
   }, [editingConnection, isOpen]);
-  const [msg, setMsg] = useState('');
   const [testing, setTesting] = useState(false);
 
   const handleSave = async () => {

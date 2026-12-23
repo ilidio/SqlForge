@@ -1,5 +1,5 @@
 import { errorMessage } from '@/lib/errors';
-import { useCallback, useEffect, useState, useMemo } from 'react';
+import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import ReactFlow, {
   Background,
   Controls,
@@ -149,8 +149,11 @@ export function QueryBuilder({ connectionId, dbType, onRunQuery }: QueryBuilderP
     }
   }, [connectionId, setNodes, handleColumnToggle, hasInitialized, setHasInitialized]);
 
+  // Reload only when the connection changes, always with the latest closure.
+  const fetchSchemaRef = useRef(fetchSchema);
+  useEffect(() => { fetchSchemaRef.current = fetchSchema; });
   useEffect(() => {
-    fetchSchema();
+    fetchSchemaRef.current();
   }, [connectionId]);
 
   const onConnect = useCallback(
@@ -224,6 +227,7 @@ export function QueryBuilder({ connectionId, dbType, onRunQuery }: QueryBuilderP
                 onConnect={onConnect}
                 nodeTypes={nodeTypes}
                 fitView
+                fitViewOptions={{ maxZoom: 1 }}
                 className="bg-slate-50 dark:bg-slate-950"
             >
                 <Background gap={16} size={1} />

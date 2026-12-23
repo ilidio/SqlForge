@@ -275,7 +275,7 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
   }
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden bg-background">
+    <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-background">
       {(hasChanges || selectedRows.size > 0 || hasClipboardData || tableName) && (
           <div className="bg-muted/30 border-b px-4 py-1.5 flex items-center justify-between animate-in fade-in slide-in-from-top-1 h-10">
               <div className="flex items-center gap-4">
@@ -336,7 +336,7 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
           </DialogContent>
       </Dialog>
 
-      <ScrollArea className="flex-1" ref={scrollAreaRef}>
+      <ScrollArea className="flex-1 min-h-0" ref={scrollAreaRef}>
         <table className="w-full text-left border-collapse text-xs whitespace-nowrap font-mono">
           <thead className="sticky top-0 bg-muted/80 backdrop-blur-md shadow-sm z-10">
             <tr className="border-b border-border">
@@ -462,19 +462,21 @@ export const ResultsTable = forwardRef<ResultsTableHandle, Props>(({ connectionI
                       <span>Truncated to first {data.row_limit ?? data.rows.length} rows</span>
                   </div>
               )}
-              <div className="flex items-center gap-2 border-l border-border/50 pl-4">
-                  <span className="text-[9px] uppercase tracking-wider font-bold opacity-60">Page Size:</span>
-                  <input 
-                    type="number" 
-                    className="w-12 h-6 bg-background border rounded px-1.5 text-xs text-foreground font-bold focus:ring-1 focus:ring-primary outline-none"
-                    value={pageSize}
-                    onChange={(e) => onPageSizeChange?.(parseInt(e.target.value) || 0)}
-                    onKeyDown={(e) => e.key === 'Enter' && onRefresh?.()}
-                  />
-                  <Button variant="ghost" size="icon-sm" className="h-6 w-6 hover:bg-background" onClick={onRefresh} title="Refresh with new page size">
-                      <RotateCcw size={10} />
-                  </Button>
-              </div>
+              {onPageSizeChange && (
+                  <div className="flex items-center gap-2 border-l border-border/50 pl-4">
+                      <span className="text-[9px] uppercase tracking-wider font-bold opacity-60">Page Size:</span>
+                      <input 
+                        type="number" 
+                        className="w-12 h-6 bg-background border rounded px-1.5 text-xs text-foreground font-bold focus:ring-1 focus:ring-primary outline-none"
+                        value={pageSize}
+                        onChange={(e) => onPageSizeChange(parseInt(e.target.value) || 0)}
+                        onKeyDown={(e) => e.key === 'Enter' && onRefresh?.()}
+                      />
+                      <Button variant="ghost" size="icon-sm" className="h-6 w-6 hover:bg-background" onClick={onRefresh} title="Refresh with new page size">
+                          <RotateCcw size={10} />
+                      </Button>
+                  </div>
+              )}
 
               {onPageChange && (
                   <div className="flex items-center gap-1 border-l border-border/50 pl-4">

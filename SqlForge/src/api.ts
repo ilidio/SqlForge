@@ -286,6 +286,7 @@ export const api = {
   testVirtualIndex: (connId: string, sql: string, indexDdl: string) => axios.post<VirtualIndexResult>(`${API_URL}/pro/what-if/analyze`, { connection_id: connId, sql, index_ddl: indexDdl }).then(r => r.data),
   getLocks: (connId: string) => axios.get<{nodes: LockNode[], edges: LockEdge[], error?: string}>(`${API_URL}/monitor/locks/${connId}`).then(r => r.data),
   getHealthAudit: (connId: string) => axios.get<{score: number, risks: HealthRisk[], summary: string}>(`${API_URL}/monitor/health/${connId}`).then(r => r.data),
+  getMetrics: (connId: string) => axios.get<{tps: number | null, cpu: number | null, connections: number | null}>(`${API_URL}/monitor/metrics/${connId}`).then(r => r.data),
   getProcesses: (connId: string) => axios.get<DbProcess[]>(`${API_URL}/monitor/processes/${connId}`).then(r => r.data),
   killSession: (connId: string, pid: string) => axios.post<{success: boolean, message: string}>(`${API_URL}/monitor/kill`, { connection_id: connId, pid }).then(r => r.data),
   runBenchmark: (connId: string, sql: string, concurrency: number, duration: number) => axios.post<BenchmarkResult>(`${API_URL}/query/benchmark`, { connection_id: connId, sql, concurrency, duration }).then(r => r.data),

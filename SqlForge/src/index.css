@@ -47,6 +47,7 @@
 }
 
 :root {
+  color-scheme: light;
   --radius: 0.5rem;
   --background: oklch(1 0 0);
   --foreground: oklch(0.1 0 0); /* Darker foreground for better contrast in light mode */
@@ -89,6 +90,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --background: oklch(0.1 0 0); /* Deeper dark background */
   --foreground: oklch(0.985 0 0);
   --card: oklch(0.13 0 0);

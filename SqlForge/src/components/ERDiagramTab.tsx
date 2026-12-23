@@ -484,7 +484,7 @@ export function ERDiagramTab({ connectionId }: ERDiagramTabProps) {
     } finally {
       setLoading(false);
     }
-  }, [connectionId, setNodes, setEdges, isEditMode, modelLevel]); 
+  }, [connectionId, setNodes, setEdges, isEditMode, modelLevel, onAddColumn, onEditColumn, onRemoveColumn, onDeleteTable]);
 
   useEffect(() => {
     if (!hasFetched) { // Only run once

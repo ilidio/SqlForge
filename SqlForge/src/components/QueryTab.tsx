@@ -1,5 +1,7 @@
 import { useState, useEffect, useImperativeHandle, forwardRef, useRef, useCallback } from 'react';
 import { api } from '../api';
+import { format } from 'sql-formatter';
+import { useTheme } from '@/lib/ThemeContext';
 import { toast } from 'sonner';
 import { ResultsTable, type ResultsTableHandle } from './ResultsTable';
 import { Button } from '@/components/ui/button';
@@ -51,6 +53,9 @@ export interface QueryTabHandle {
 
 export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbType, initialSql = '', initialParameters, onSqlChange }, ref) => {
   const [sql, setSql] = useState(initialSql);
+  const { theme } = useTheme();
+  const editorTheme = theme === 'light' || (theme === 'system' && !window.matchMedia?.('(prefers-color-scheme: dark)').matches)
+    ? 'light' : 'vs-dark';
   const resultsTableRef = useRef<ResultsTableHandle>(null);
   const [result, setResult] = useState<{columns: string[], rows: Record<string, unknown>[], error: string | null, truncated?: boolean, row_limit?: number} | null>(null);
   const [executedSql, setExecutedSql] = useState(''); // SQL that produced `result`
@@ -254,8 +259,18 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
     }
   };
 
+  // Monaco ships no SQL formatter, so format here and apply as one undoable edit.
   const formatSql = () => {
-    editorRef.current?.getAction('editor.action.formatDocument')?.run();
+    const editor = editorRef.current;
+    const model = editor?.getModel();
+    if (!editor || !model) return;
+    const language = ({ postgresql: 'postgresql', mysql: 'mysql', sqlite: 'sqlite', mssql: 'transactsql', oracle: 'plsql' } as const)[dbType ?? ''] ?? 'sql';
+    try {
+      const text = format(model.getValue(), { language, paramTypes: { named: [':'] } });
+      editor.executeEdits('format', [{ range: model.getFullModelRange(), text }]);
+    } catch (e: unknown) {
+      toast.error('Could not format this SQL: ' + errorMessage(e));
+    }
   };
 
   const toggleAi = (open?: boolean) => {
@@ -487,8 +502,8 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
         )}
 
         {/* Main Toolbar */}
-        <div className="bg-muted/30 p-1.5 flex justify-between items-center border-b border-border h-11">
-          <div className="flex items-center gap-4 px-2">
+        <div className="bg-muted/30 p-1.5 flex flex-wrap gap-y-1.5 justify-between items-center border-b border-border min-h-11 shrink-0">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-foreground/70">
                 <Terminal size={14} className="text-primary" />
                 SQL Editor
@@ -546,7 +561,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
               </PopoverContent>
             </Popover>
           </div>
-          <div className="flex gap-2 mr-1 items-center">
+          <div className="flex flex-wrap gap-2 mr-1 ml-auto items-center justify-end">
              {result && result.rows && result.rows.length > 0 && (
                  <Popover>
                     <PopoverTrigger asChild>
@@ -723,7 +738,7 @@ export const QueryTab = forwardRef<QueryTabHandle, Props>(({ connectionId, dbTyp
                     setSql(newSql);
                     onSqlChange?.(newSql);
                 }}
-                theme="vs-dark" // We can toggle this based on app theme if needed
+                theme={editorTheme}
                 onMount={handleEditorDidMount}
                 options={{
                     minimap: { enabled: false },

@@ -10,6 +10,7 @@ from sqlglot.dialects.dialect import Dialect
 from sqlglot.tokens import TokenType
 from models import ConnectionConfig, TableInfo, ColumnInfo, ForeignKeyInfo, TableSchema, AlterTableRequest, ColumnDefinition, IndexInfo
 import os
+import atexit
 from sqlalchemy import event
 from pymysql.constants import CLIENT
 from datetime import date
@@ -19,6 +20,8 @@ import ssl
 import ast
 import re
 import redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 from pymongo import MongoClient
 import csv
 import json
@@ -383,6 +386,9 @@ def _ssl_context(config: ConnectionConfig) -> ssl.SSLContext:
     return context
 
 
+REDIS_TLS_TIMEOUT = 10
+
+
 def redis_tls(config: ConnectionConfig) -> Dict[str, Any]:
     """Extra redis.Redis() keyword arguments for this connection."""
     if not ssl_enabled(config):
@@ -390,6 +396,10 @@ def redis_tls(config: ConnectionConfig) -> Dict[str, Any]:
     _check_ssl(config)
     options: Dict[str, Any] = {
         "ssl": True,
+        # The handshake runs under socket_timeout: without one, a server that
+        # doesn't speak TLS never answers and the call hangs forever.
+        "socket_timeout": REDIS_TLS_TIMEOUT,
+        "retry": Retry(NoBackoff(), 0),  # or the wait above is repeated on each attempt
         "ssl_cert_reqs": "none" if config.ssl.mode == 'require' else "required",
         "ssl_check_hostname": config.ssl.mode == 'verify-full',
     }
@@ -428,15 +438,20 @@ def sql_connect_args(config: ConnectionConfig, local_port: int = None) -> Dict[s
     _check_ssl(config)
     if config.type == 'postgresql':
         args["sslmode"] = config.ssl.mode
-        for key, value in (("sslrootcert", config.ssl.ca_path), ("sslcert", config.ssl.cert_path),
+        # libpq silently upgrades 'require' to 'verify-ca' when given a root
+        # certificate, unlike every other engine here.
+        ca_path = None if config.ssl.mode == 'require' else config.ssl.ca_path
+        for key, value in (("sslrootcert", ca_path), ("sslcert", config.ssl.cert_path),
                            ("sslkey", config.ssl.key_path)):
             if value:
                 args[key] = value
     elif config.type == 'mysql':
         args["ssl"] = _ssl_context(config)
     elif config.type == 'mssql':
+        if config.ssl.cert_path:
+            raise ValueError("SQL Server connections don't support SSL client certificates.")
         if config.ssl.mode != 'require':
-            raise ValueError("SQL Server connections only support SSL mode 'require': this driver can't verify certificates.")
+            _check_freetds_ca(config)
         args["encryption"] = "require"
     elif config.type == 'oracle':
         host = "127.0.0.1" if local_port else config.host
@@ -446,6 +461,57 @@ def sql_connect_args(config: ConnectionConfig, local_port: int = None) -> Dict[s
     else:
         raise ValueError(f"SSL is not supported for {config.type} connections.")
     return args
+
+
+# pymssql has no parameter for a CA file: FreeTDS only takes it from a
+# freetds.conf section, selected by using the section name as the server name.
+_freetds_lock = threading.Lock()
+_freetds_sections: Dict[str, str] = {}
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _check_freetds_ca(config: ConnectionConfig) -> None:
+    path = config.ssl.ca_path
+    if not path:
+        raise ValueError(f"SQL Server needs a CA certificate file for SSL mode '{config.ssl.mode}'.")
+    if not os.path.isfile(path):
+        raise ValueError(f"CA certificate file not found: {path}")
+
+
+def _freetds_alias(config: ConnectionConfig, host: str, port: int) -> str:
+    """Writes the FreeTDS section that makes this connection verify the server
+    certificate and returns its name."""
+    _check_ssl(config)
+    _check_freetds_ca(config)
+    check_name = "yes" if config.ssl.mode == 'verify-full' else "no"
+    for value in (host, config.ssl.ca_path):
+        if not value or any(c in value for c in "\r\n[];#"):
+            raise ValueError("The host or CA path has characters that can't be used with SQL Server SSL.")
+    body = (f"\thost = {host}\n\tport = {int(port)}\n\ttds version = 7.4\n\tencryption = require\n"
+            f"\tca file = {config.ssl.ca_path}\n\tcheck certificate hostname = {check_name}\n")
+    # Named after its content, so edited or concurrent connections never share a section
+    alias = "sqlforge_" + hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+    # Imported here: internal_db resolves the data directory on import.
+    from internal_db import get_data_dir
+    # One file per process, so two running instances don't overwrite each other
+    path = os.path.join(get_data_dir(), f"freetds-{os.getpid()}.conf")
+    with _freetds_lock:
+        if not _freetds_sections:
+            atexit.register(_remove_quietly, path)
+        if alias not in _freetds_sections or not os.path.exists(path):
+            _freetds_sections[alias] = f"[{alias}]\n{body}"
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                f.write("".join(_freetds_sections.values()))
+            os.replace(path + ".tmp", path)  # a concurrent login sees old or new, never half
+        os.environ["FREETDSCONF"] = path
+    return alias
 
 
 class _TLSMySQLConnection(pymysql.connections.Connection):
@@ -515,6 +581,10 @@ def get_connection_url(config: ConnectionConfig, local_port: int = None) -> str:
     elif config.type == 'mysql':
         return f"mysql+pymysql://{user}:{password}@{host}:{port}/{config.database}"
     elif config.type == 'mssql':
+        if ssl_enabled(config) and config.ssl.mode != 'require':
+            # The port has to stay in the server name, or pymssql appends 1433
+            host = _freetds_alias(config, host, port or 1433)
+            port = port or 1433
         return f"mssql+pymssql://{user}:{password}@{host}:{port}/{config.database}"
     elif config.type == 'oracle':
         return f"oracle+oracledb://{user}:{password}@{host}:{port}/?service_name={quote(config.database or '', safe='')}"

@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
-import { api, type ConnectionConfig, type Favorite } from '../api';
+import React, { useState } from 'react';
+import { api, type ConnectionConfig } from '../api';
+import { useSidebarData } from '../hooks/useSidebarData';
+import { useConnectionTree } from '../hooks/useConnectionTree';
 import { buildTableQuery, quoteIdent } from '@/lib/sqlDialect';
-import { errorMessage } from '@/lib/errors';
 import type { QueryParameter } from '@/lib/queryParams';
 import { Database, Table, Plus, RefreshCw, History, Clock, ChevronRight, ChevronDown, Layers, FileText, Key, Box, Search, Settings, Zap, Cpu, Terminal, Wand2, Activity, Sparkles, Play, Star } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -80,100 +81,10 @@ export const Sidebar: React.FC<Props> = ({
 }) => {
   const { theme, setTheme } = useTheme();
     const [activeTab, setActiveTab] = useState('connections');
-    const [history, setHistory] = useState<{id: string, connection_id: string, sql: string, status: string, timestamp: string, duration_ms: number}[]>([]);
-    const [favorites, setFavorites] = useState<Favorite[]>([]);
-    const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-    const [tables, setTables] = useState<Record<string, {name: string, type: string}[]>>({});
-    const [loadingIds, setLoadingIds] = useState<Set<string>>(new Set());
-    const [connectionErrors, setConnectionErrors] = useState<Record<string, string>>({});
     const [searchTerm, setSearchTerm] = useState('');
-  
-    const loadHistory = async () => {
-      // Keep local loading for history
-      try {
-          const data = await api.getHistory();
-          setHistory(data);
-      } catch (e) {
-          console.error(e);
-      }
-    };
-
-    const loadFavorites = React.useCallback(async () => {
-        try {
-            const data = await api.getFavorites();
-            setFavorites(data);
-        } catch (e) {
-            console.error(e);
-        }
-    }, []);
-  
-      useEffect(() => {
-        window.addEventListener('sqlforge:favorites-changed', loadFavorites);
-        return () => window.removeEventListener('sqlforge:favorites-changed', loadFavorites);
-      }, [loadFavorites]);
-
-      useEffect(() => {
-        if (activeTab === 'history') loadHistory();
-        if (activeTab === 'connections') loadFavorites();
-      }, [activeTab, loadFavorites]);
-    
-      useEffect(() => {
-        // Clear tables and collapse for offline connections
-        Object.entries(healthStatuses).forEach(([id, status]) => {
-          if (status === 'offline') {
-            if (tables[id]) {
-              setTables(prev => {
-                const next = { ...prev };
-                delete next[id];
-                return next;
-              });
-            }
-            if (expanded[id]) {
-              setExpanded(prev => ({ ...prev, [id]: false }));
-            }
-          }
-        });
-      }, [healthStatuses]);
-    
-      const toggleConnection = async (conn: ConnectionConfig) => {
-        if (!conn.id) return;
-        onSelectConnection?.(conn.id);
-        
-        const isExpanded = expanded[conn.id];
-        const isConnected = healthStatuses[conn.id] === 'online';
-    
-        // If trying to expand an offline connection, trigger connect instead
-        if (!isExpanded && !isConnected) {
-          onConnect?.(conn.id);
-          return;
-        }
-    
-        setExpanded(prev => ({ ...prev, [conn.id!]: !isExpanded }));
-        // If we are expanding and don't have tables (or had an error), try to fetch
-    if (!isExpanded && (!tables[conn.id] || connectionErrors[conn.id])) {
-        setLoadingIds(prev => new Set(prev).add(conn.id!));
-        try {
-            setConnectionErrors(prev => {
-                const next = { ...prev };
-                delete next[conn.id!];
-                return next;
-            });
-            const t = await api.getTables(conn.id);
-            setTables(prev => ({ ...prev, [conn.id!]: t }));
-        } catch (e) {
-            console.error(e);
-            setConnectionErrors(prev => ({ ...prev, [conn.id!]: errorMessage(e) }));
-            // Keep it expanded so error is visible
-            setExpanded(prev => ({ ...prev, [conn.id!]: true }));
-        } finally {
-            setLoadingIds(prev => {
-                const next = new Set(prev);
-                next.delete(conn.id!);
-                return next;
-            });
-        }
-    }
-  };
+    const { history, favorites, loadHistory, loadFavorites, removeFavorite } = useSidebarData(activeTab);
+    const { expanded, tables, loadingIds, connectionErrors, toggleConnection, setGroupExpanded } =
+        useConnectionTree(healthStatuses, onSelectConnection, onConnect);
 
   const getIconForTable = (type: string) => {
       if (type === 'view') return <FileText size={13} className="text-amber-500/80" />;
@@ -243,7 +154,7 @@ export const Sidebar: React.FC<Props> = ({
                                     className="h-4 w-4 opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive"
                                     onClick={(e) => {
                                         e.stopPropagation();
-                                        api.removeFavorite(fav.id).then(() => loadFavorites());
+                                        removeFavorite(fav.id);
                                     }}
                                 >
                                     <X size={10} />
@@ -435,7 +346,7 @@ export const Sidebar: React.FC<Props> = ({
                                                             className="flex items-center gap-1.5 px-1 py-1 text-[10px] font-bold text-muted-foreground/60 uppercase tracking-tighter cursor-pointer hover:text-foreground transition-colors"
                                                             onClick={(e) => {
                                                                 e.stopPropagation();
-                                                                setExpanded(prev => ({ ...prev, [groupKey]: !isGroupExpanded }));
+                                                                setGroupExpanded(groupKey, !isGroupExpanded);
                                                             }}
                                                         >
                                                             {isGroupExpanded ? <ChevronDown size={10} /> : <ChevronRight size={10} />}

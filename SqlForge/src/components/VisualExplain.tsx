@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import ReactFlow, {
   Background,
   Controls,
@@ -6,6 +6,7 @@ import ReactFlow, {
   type Edge,
   Position,
   useNodesState,
+  type ReactFlowInstance,
   useEdgesState,
   Handle,
   type NodeProps,
@@ -142,6 +143,14 @@ interface VisualExplainProps {
 export function VisualExplain({ plan, dialect }: VisualExplainProps) {
     const [nodes, setNodes, onNodesChange] = useNodesState([]);
     const [edges, setEdges, onEdgesChange] = useEdgesState([]);
+    const [flow, setFlow] = useState<ReactFlowInstance | null>(null);
+
+    // The `fitView` prop only applies on mount; each new plan needs re-centring.
+    useEffect(() => {
+        if (!flow) return;
+        const timer = setTimeout(() => flow.fitView({ padding: 0.15 }), 50);
+        return () => clearTimeout(timer);
+    }, [flow, plan]);
 
     useEffect(() => {
         if (!plan) return;
@@ -170,6 +179,16 @@ export function VisualExplain({ plan, dialect }: VisualExplainProps) {
         }
     }, [plan, dialect, setNodes, setEdges]);
 
+    // Only these two have a graph parser; an empty canvas would look like a failure.
+    if (plan && dialect !== 'postgresql' && dialect !== 'mysql') {
+        return (
+            <div className="h-full w-full overflow-auto p-4 text-xs">
+                <p className="mb-2 text-muted-foreground">No graphical plan for {dialect}. Raw plan:</p>
+                <pre className="font-mono whitespace-pre-wrap">{JSON.stringify(plan, null, 2)}</pre>
+            </div>
+        );
+    }
+
     return (
         <div className="h-full w-full bg-slate-50 dark:bg-slate-950 flex flex-col">
             <ReactFlow
@@ -179,12 +198,14 @@ export function VisualExplain({ plan, dialect }: VisualExplainProps) {
                 onEdgesChange={onEdgesChange}
                 nodeTypes={nodeTypes}
                 fitView
+                onInit={setFlow}
                 attributionPosition="bottom-right"
             >
                 <Background gap={16} size={1} />
                 <Controls />
                 <Panel position="top-left" className="bg-background/90 backdrop-blur p-3 rounded-lg border shadow-sm text-xs space-y-2">
-                    <div className="font-bold border-b pb-1">Legend</div>
+                    <details className="space-y-2">
+                    <summary className="font-bold cursor-pointer">Legend</summary>
                     <div className="space-y-1">
                         <div className="font-semibold text-muted-foreground mb-1">Cost / Performance</div>
                         <div className="flex items-center gap-2"><div className="w-3 h-3 bg-red-50 border-2 border-red-500 rounded"></div> High Relative Cost</div>
@@ -206,6 +227,7 @@ export function VisualExplain({ plan, dialect }: VisualExplainProps) {
                              <span>Cardinality Mismatch</span>
                          </div>
                     </div>
+                    </details>
                 </Panel>
             </ReactFlow>
         </div>

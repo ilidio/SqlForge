@@ -75,7 +75,8 @@ def test_restore_that_cannot_run_is_an_error(tmp_path, db):
     bogus.write_text("[]")
 
     assert backup.restore_database(db, str(bogus))["status"] == "error"
-    assert backup.restore_database(db, str(tmp_path))["status"] == "error"
+    (tmp_path / "no-tables").mkdir()
+    assert backup.restore_database(db, str(tmp_path / "no-tables"))["status"] == "error"
     redis_config = ConnectionConfig(name="r", type="redis", database="0")
     assert backup.restore_database(redis_config, str(bogus))["status"] == "error"
 

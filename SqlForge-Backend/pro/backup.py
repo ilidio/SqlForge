@@ -11,12 +11,27 @@ from datetime import datetime
 import database
 from models import ConnectionConfig
 import internal_db
+from pro import logical
 
 BACKUP_DIR = os.path.join(internal_db.get_data_dir(), "backups")
 
 _OWN_TRANSACTION = re.compile(
     r"^\s*BEGIN(\s+(DEFERRED|IMMEDIATE|EXCLUSIVE))?(\s+TRANSACTION)?\s*;", re.IGNORECASE | re.MULTILINE
 )
+
+@contextmanager
+def _mongo_args(config: ConnectionConfig):
+    """Credentials for mongodump/mongorestore, with the password in a private config file."""
+    if not config.username:
+        yield []
+        return
+    handle, path = tempfile.mkstemp(suffix=".yaml")  # created with mode 0600
+    try:
+        with os.fdopen(handle, "w") as f:
+            f.write(f"password: {json.dumps(config.password or '')}\n")
+        yield [f"--config={path}", "--username", config.username, "--authenticationDatabase", "admin"]
+    finally:
+        os.unlink(path)
 
 @contextmanager
 def _mysql_args(config: ConnectionConfig):
@@ -37,7 +52,9 @@ def _pg_env(config: ConnectionConfig):
         env["PGPASSWORD"] = config.password
     if database.ssl_enabled(config):
         env["PGSSLMODE"] = config.ssl.mode
-        for name, value in (("PGSSLROOTCERT", config.ssl.ca_path), ("PGSSLCERT", config.ssl.cert_path),
+        # libpq upgrades 'require' to 'verify-ca' when given a root certificate
+        ca_path = None if config.ssl.mode == "require" else config.ssl.ca_path
+        for name, value in (("PGSSLROOTCERT", ca_path), ("PGSSLCERT", config.ssl.cert_path),
                             ("PGSSLKEY", config.ssl.key_path)):
             if value:
                 env[name] = value
@@ -60,10 +77,7 @@ def _tls_args(config: ConnectionConfig):
             args.append("--tlsAllowInvalidHostnames")
         flags = (("--tlsCAFile=", ssl.ca_path), ("--tlsCertificateKeyFile=", ssl.cert_path))
         return args + [flag + value for flag, value in flags if value]
-    # redis-cli always checks the certificate unless told not to
-    args = ["--tls"] + (["--insecure"] if mode == "require" else [])
-    flags = (("--cacert", ssl.ca_path), ("--cert", ssl.cert_path), ("--key", ssl.key_path))
-    return args + [part for flag, value in flags if value for part in (flag, value)]
+    return []
 
 def _run_restore(command: list, **kwargs):
     try:
@@ -181,7 +195,11 @@ def backup_database(config: ConnectionConfig, output_dir: str = BACKUP_DIR, incr
     }
 
     try:
-        if native:
+        if config.type == 'redis':
+            dump_path = os.path.join(backup_folder, logical.REDIS_FILE)
+            report["keys"] = logical.backup_redis(config, dump_path)
+            report["file_path"] = dump_path
+        elif native:
             file_name = f"dump_{timestamp}.sql"
             full_path = os.path.join(backup_folder, file_name)
             
@@ -199,9 +217,9 @@ def backup_database(config: ConnectionConfig, output_dir: str = BACKUP_DIR, incr
             elif config.type == 'mongodb':
                 # MongoDB uses mongodump, usually creating a folder
                 mongo_path = os.path.join(backup_folder, "mongo_dump")
-                cmd = ["mongodump", "--host", config.host, "--port", str(config.port), "--db", config.database, "--out", mongo_path, *_tls_args(config)]
-                if config.username: cmd += ["--username", config.username, "--password", config.password]
-                subprocess.run(cmd, check=True)
+                with _mongo_args(config) as auth:
+                    subprocess.run(["mongodump", "--host", config.host, "--port", str(config.port), "--db", config.database,
+                                    "--out", mongo_path, *auth, *_tls_args(config)], check=True)
                 report["file_path"] = mongo_path
                 
             elif config.type == 'sqlite':
@@ -228,15 +246,6 @@ def backup_database(config: ConnectionConfig, output_dir: str = BACKUP_DIR, incr
                 report["incremental"] = incremental
                 report["last_backup_time"] = None  # full backup has no prior reference
             
-            elif config.type == 'redis':
-                # Redis uses SAVE command or copies rdb file
-                # Simplest via CLI: redis-cli
-                rdb_path = os.path.join(backup_folder, "dump.rdb")
-                cmd = ["redis-cli", "-h", config.host, "-p", str(config.port), "--rdb", rdb_path, *_tls_args(config)]
-                if config.password: cmd += ["-a", config.password]
-                subprocess.run(cmd, check=True)
-                report["file_path"] = rdb_path
-            
             else:
                 # Fallback to logical JSON backup
                 return logical_json_backup(config, backup_folder, incremental)
@@ -259,9 +268,13 @@ def logical_json_backup(config: ConnectionConfig, backup_path: str, incremental:
 
     current_backup_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    report = {"status": "success", "tables": [], "incremental": incremental, "last_backup_time": last_backup_time}
+    report = {"status": "success", "tables": [], "incremental": incremental, "last_backup_time": last_backup_time,
+              "file_path": backup_path}
     try:
-        tables = database.get_tables(config)
+        if config.type == 'mongodb':
+            report["tables"] = logical.backup_mongo(config, backup_path)
+            report["incremental"] = False  # collections are always copied whole
+        tables = [] if config.type == 'mongodb' else database.get_tables(config)
         for table in tables:
             if table.type != 'table': continue
             file_path = os.path.join(backup_path, f"{table.name}.json")
@@ -269,9 +282,7 @@ def logical_json_backup(config: ConnectionConfig, backup_path: str, incremental:
             where_clause = None
             if incremental and last_backup_time:
                 where_clause = f"updated_at > '{last_backup_time}'"
-            generator = database.stream_export_data(config, table.name, file_format="json", where_clause=where_clause)
-            with open(file_path, "w") as f:
-                for chunk in generator: f.write(chunk)
+            logical.export_table(config, table.name, file_path, where_clause)
             report["tables"].append(table.name)
         
         with open(metadata_path, "w") as f:
@@ -298,8 +309,19 @@ def restore_database(config: ConnectionConfig, backup_path: str):
         if not os.path.exists(backup_path):
             return error("Backup not found")
 
-        if os.path.isdir(backup_path) and config.type != 'mongodb':
-            return error("Restoring logical JSON backup folders is not supported. Import each table from its JSON file.")
+        if config.type == 'redis':
+            if os.path.isdir(backup_path):
+                backup_path = os.path.join(backup_path, logical.REDIS_FILE)
+                if not os.path.exists(backup_path):
+                    return error("No Redis backup in this folder")
+            return {"status": "success", "message": "Restore completed. " + logical.restore_redis(config, backup_path)}
+
+        if os.path.isdir(backup_path):
+            if logical.backup_files(backup_path):
+                restore = logical.restore_mongo_folder if config.type == 'mongodb' else logical.restore_sql_folder
+                return {"status": "success", "message": "Restore completed. " + restore(config, backup_path)}
+            if config.type != 'mongodb':
+                return error("No table backups (.json) in this folder")
 
         # Handle native formats
         if config.type == 'postgresql':
@@ -312,11 +334,9 @@ def restore_database(config: ConnectionConfig, backup_path: str):
                 _run_restore(["mysql", *args, *_tls_args(config), config.database], stdin=dump)
 
         elif config.type == 'mongodb':
-            if any(name.endswith(".json") for name in (os.listdir(backup_path) if os.path.isdir(backup_path) else [backup_path])):
-                return error("Restoring logical JSON backups is not supported. Import each collection from its JSON file.")
-            cmd = ["mongorestore", "--host", config.host, "--port", str(config.port), "--db", config.database, *_tls_args(config), backup_path]
-            if config.username: cmd += ["--username", config.username, "--password", config.password]
-            subprocess.run(cmd, check=True)
+            with _mongo_args(config) as auth:
+                _run_restore(["mongorestore", "--host", config.host, "--port", str(config.port), "--db", config.database,
+                              *auth, *_tls_args(config), backup_path])
 
         elif config.type == 'sqlite':
             with open(backup_path, "rb") as f:
@@ -325,9 +345,6 @@ def restore_database(config: ConnectionConfig, backup_path: str):
             if os.path.exists(config.filepath) and os.path.samefile(backup_path, config.filepath):
                 return error("The backup file is the database itself")
             _copy_sqlite(backup_path, config.filepath)
-
-        elif config.type == 'redis':
-            return error("Redis .rdb restore is not supported: stop the server, replace its dump.rdb and start it again.")
 
         else:
             return error(f"Restore is not supported for {config.type} with this file")

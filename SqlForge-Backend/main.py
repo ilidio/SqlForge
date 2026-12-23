@@ -655,6 +655,14 @@ def get_health_audit(conn_id: str):
         raise HTTPException(status_code=404, detail="Connection not found")
     return HealthAuditor.get_health_score(config)
 
+@app.get("/monitor/metrics/{conn_id}")
+def get_realtime_metrics_endpoint(conn_id: str):
+    # A plain def: it samples for a second, so it must run in the threadpool
+    config = internal_db.get_connection(conn_id)
+    if not config:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    return MonitorManager.get_realtime_metrics(config)
+
 @app.get("/monitor/processes/{conn_id}")
 async def get_active_processes_endpoint(conn_id: str):
     config = internal_db.get_connection(conn_id)

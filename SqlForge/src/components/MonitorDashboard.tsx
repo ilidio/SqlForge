@@ -1,5 +1,5 @@
 import { errorMessage } from '@/lib/errors';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import type { DbProcess, HealthRisk } from '../api';
@@ -21,6 +21,7 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
     const [killPid, setKillPid] = useState<string | null>(null);
     const [processes, setProcesses] = useState<DbProcess[]>([]);
     const [healthScore, setHealthScore] = useState<number>(100);
+    const [metrics, setMetrics] = useState<{tps: number | null, cpu: number | null, connections: number | null} | null>(null);
     const [risks, setRisks] = useState<HealthRisk[]>([]);
     const [auditLoading, setAuditLoading] = useState(false);
 
@@ -28,12 +29,12 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
         if (open) {
             api.getConnections().then(conns => {
                 setConnections(conns);
-                if (conns.length > 0 && !selectedId) setSelectedId(conns[0].id!);
+                if (conns.length > 0) setSelectedId(prev => prev || conns[0].id!);
             });
         }
     }, [open]);
 
-    const fetchData = async () => {
+    const fetchData = useCallback(async () => {
         if (!selectedId) return;
         setAuditLoading(true);
         try {
@@ -44,12 +45,14 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
             setHealthScore(health.score);
             setRisks(health.risks);
             setProcesses(procList);
+            // Metrics are optional: not every engine or user can provide them.
+            setMetrics(await api.getMetrics(selectedId).catch(() => null));
         } catch (e) {
             console.error("Failed to fetch monitoring data", e);
         } finally {
             setAuditLoading(false);
         }
-    };
+    }, [selectedId]);
 
     useEffect(() => {
         if (open && selectedId) {
@@ -57,7 +60,7 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
             const interval = setInterval(fetchData, 5000);
             return () => clearInterval(interval);
         }
-    }, [open, selectedId]);
+    }, [open, selectedId, fetchData]);
 
     const killProcess = async () => {
         if (!selectedId || !killPid) return;
@@ -118,9 +121,12 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
 
                         <TabsContent value="stats" className="flex-1 p-6 space-y-6 mt-0">
                             {/* Top Stats Cards */}
-                            <div className="grid grid-cols-2 gap-4">
+                            <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
                                 {[
-                                    { label: 'Listed Processes', value: processes.length, icon: Users, color: 'text-blue-500' },
+                                    { label: 'Transactions / s', value: metrics?.tps ?? '—', icon: Activity, color: 'text-primary' },
+                                    { label: 'CPU', value: metrics?.cpu == null ? '—' : `${metrics.cpu}%`, icon: Activity, color: 'text-primary' },
+                                    { label: 'Connections', value: metrics?.connections ?? '—', icon: Users, color: 'text-primary' },
+                                    { label: 'Listed Processes', value: processes.filter(p => (p as { state?: string }).state !== 'n/a').length, icon: Users, color: 'text-blue-500' },
                                     { label: 'Health Score', value: `${healthScore}%`, icon: ShieldAlert, color: healthScore > 80 ? 'text-emerald-500' : healthScore > 50 ? 'text-amber-500' : 'text-destructive' },
                                 ].map((stat, i) => (
                                     <div key={i} className="bg-background border rounded-xl p-4 shadow-sm space-y-2">
@@ -132,10 +138,6 @@ export default function MonitorDashboard({ open, onOpenChange }: MonitorDashboar
                                     </div>
                                 ))}
                             </div>
-
-                            <p className="text-xs text-muted-foreground border border-dashed rounded-xl p-4">
-                                Live throughput and CPU metrics are not available yet. Use the Insights (Grafana) tab if the monitoring stack is running.
-                            </p>
 
                             {/* Process List */}
                             <div className="bg-background border rounded-xl shadow-sm overflow-hidden flex flex-col">

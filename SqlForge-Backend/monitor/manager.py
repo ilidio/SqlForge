@@ -6,8 +6,8 @@ from sqlalchemy import text
 from monitor import native
 
 SQL_PROCESS_QUERIES = {
-    'postgresql': "SELECT pid, usename as user, query, now() - query_start as duration, state FROM pg_stat_activity WHERE state != 'idle'",
-    'mysql': "SELECT ID as pid, USER as user, INFO as query, TIME as duration, STATE as state FROM INFORMATION_SCHEMA.PROCESSLIST WHERE COMMAND != 'Sleep'",
+    'postgresql': "SELECT pid, usename as user, query, now() - query_start as duration, state FROM pg_stat_activity WHERE state != 'idle' AND pid <> pg_backend_pid()",
+    'mysql': "SELECT ID as pid, USER as user, INFO as query, TIME as duration, STATE as state FROM INFORMATION_SCHEMA.PROCESSLIST WHERE COMMAND != 'Sleep' AND ID <> CONNECTION_ID()",
     'mssql': """SELECT r.session_id AS pid, s.login_name AS [user], t.text AS query,
                        CONCAT(r.total_elapsed_time / 1000, 's') AS duration, r.status AS state
                 FROM sys.dm_exec_requests r
@@ -20,6 +20,102 @@ SQL_PROCESS_QUERIES = {
                  LEFT JOIN v$sql q ON q.sql_id = s.sql_id AND q.child_number = s.sql_child_number
                  WHERE s.type = 'USER' AND s.status = 'ACTIVE' AND s.sid <> SYS_CONTEXT('USERENV', 'SID')""",
 }
+
+SAMPLE_SECONDS = 1.0
+
+# "transactions" is a running total, turned into a rate by sampling it twice
+SQL_METRICS = {
+    'postgresql': {
+        "connections": "SELECT count(*) FROM pg_stat_activity WHERE datname IS NOT NULL",
+        "transactions": "SELECT sum(xact_commit + xact_rollback) FROM pg_stat_database",
+    },
+    'mysql': {
+        "connections": "SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Threads_connected'",
+        "transactions": "SELECT SUM(VARIABLE_VALUE) FROM performance_schema.global_status WHERE VARIABLE_NAME IN ('Com_commit', 'Com_rollback', 'Questions')",
+    },
+    'mssql': {
+        "connections": "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1",
+        "transactions": "SELECT cntr_value FROM sys.dm_os_performance_counters WHERE counter_name = 'Transactions/sec' AND instance_name = '_Total'",
+        "cpu": """SELECT TOP 1 CONVERT(xml, record).value('(//SystemHealth/ProcessUtilization)[1]', 'int')
+                  FROM sys.dm_os_ring_buffers
+                  WHERE ring_buffer_type = 'RING_BUFFER_SCHEDULER_MONITOR' AND record LIKE '%<SystemHealth>%'
+                  ORDER BY [timestamp] DESC""",
+    },
+    'oracle': {
+        "connections": "SELECT COUNT(*) FROM v$session WHERE type = 'USER'",
+        "transactions": "SELECT SUM(value) FROM v$sysstat WHERE name IN ('user commits', 'user rollbacks')",
+        "cpu": "SELECT ROUND(MAX(value), 1) FROM v$sysmetric WHERE metric_name = 'Host CPU Utilization (%)'",
+    },
+}
+
+
+def _sql_metrics(config, metrics):
+    queries = SQL_METRICS[config.type]
+    engine = get_engine(config)
+
+    def scalar(name):
+        query = queries.get(name)
+        if not query:
+            return None
+        try:
+            # A fresh connection each time: statistics are cached per transaction
+            with engine.connect() as conn:
+                if config.type == 'mssql':
+                    value = conn.exec_driver_sql(query.replace('%', '%%')).scalar()
+                else:
+                    value = conn.execute(text(query)).scalar()
+            return None if value is None else float(value)
+        except Exception as e:
+            metrics["error"] = str(e)
+            return None
+
+    with engine.connect():
+        pass  # an unreachable server is reported once, not once per metric
+
+    connections = scalar("connections")
+    metrics["connections"] = None if connections is None else int(connections)
+    metrics["cpu"] = scalar("cpu")
+    first, started = scalar("transactions"), time.monotonic()
+    if first is None:
+        return
+    time.sleep(SAMPLE_SECONDS)
+    second = scalar("transactions")
+    if second is not None:
+        metrics["tps"] = round(max(second - first, 0) / (time.monotonic() - started), 1)
+
+
+def _mongo_metrics(config, metrics):
+    client = native._mongo(config)
+    try:
+        def sample():
+            status = client.admin.command("serverStatus")
+            return status, sum(status["opcounters"].values()), time.monotonic()
+
+        status, first, started = sample()
+        metrics["connections"] = status["connections"]["current"]
+        time.sleep(SAMPLE_SECONDS)
+        _, second, ended = sample()
+        metrics["tps"] = round(max(second - first, 0) / (ended - started), 1)
+    finally:
+        client.close()
+
+
+def _redis_metrics(config, metrics):
+    client = native._redis(config)
+    try:
+        def cpu_seconds(info):
+            return info["used_cpu_sys"] + info["used_cpu_user"]
+
+        first, started = client.info(), time.monotonic()
+        time.sleep(SAMPLE_SECONDS)
+        second = client.info()
+        metrics["connections"] = second["connected_clients"]
+        metrics["tps"] = second["instantaneous_ops_per_sec"]
+        # Share of one core used by the server process
+        metrics["cpu"] = round((cpu_seconds(second) - cpu_seconds(first)) / (time.monotonic() - started) * 100, 1)
+    finally:
+        client.close()
+
 
 class MonitorManager:
     @staticmethod
@@ -50,9 +146,17 @@ class MonitorManager:
 
     @staticmethod
     def get_realtime_metrics(config):
-        # Polls system views for realtime metrics (TPS/CPU/Connections)
-        return {
-            "tps": 42,
-            "cpu": 15,
-            "connections": 5
-        }
+        """
+        {"tps", "cpu", "connections"}; a value is None when the engine (or this
+        user's privileges) can't provide it. "cpu" is a percentage.
+        """
+        metrics = {"tps": None, "cpu": None, "connections": None}
+        try:
+            collect = {'mongodb': _mongo_metrics, 'redis': _redis_metrics}.get(config.type)
+            if collect:
+                collect(config, metrics)
+            elif config.type in SQL_METRICS:
+                _sql_metrics(config, metrics)
+        except Exception as e:
+            metrics["error"] = str(e)
+        return metrics
